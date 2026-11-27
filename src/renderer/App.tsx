@@ -615,7 +615,7 @@ export function App() {
             <kbd className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-200 font-semibold">长按西瓜键</kbd> 冻结并关屏待机
           </span>
         </div>
-        <div>拿起手柄自动唤醒小米电视 · HDMI 1 显示器模式常驻</div>
+        <div>拿起手柄自动亮屏切入 HDMI 1 · 放回充电底座自动冻结休眠</div>
       </footer>
 
       {/* HIGH-PRIORITY STEAMOS-STYLE QUICK MENU OVERLAY */}

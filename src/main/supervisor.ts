@@ -349,6 +349,7 @@ export class ConsoleSupervisor {
   }
 
   async openQuickMenu(): Promise<void> {
+    console.log(`[ember] openQuickMenu (phase=${this.phase}, active=${this.activeSession?.gameId ?? "none"})`);
     if (!this.activeSession) {
       // Even without a game running, pressing Guide opens the system quick drawer!
       this.phase = this.phase === "quick-menu" ? "home" : "quick-menu";
@@ -488,6 +489,13 @@ export class ConsoleSupervisor {
 
   async wakeTv(reason: "hotplug" | "activity" | "manual" = "manual"): Promise<void> {
     console.log(`[ember] wakeTv triggered (reason=${reason}, phase=${this.phase})`);
+    const wasSleeping = this.phase === "sleeping";
+    if (wasSleeping) {
+      // Immediately unlock UI navigation before awaiting network/ADB round-trip
+      this.phase = this.activeSession ? "quick-menu" : "home";
+      this.emitState();
+      void this.sway.activateWorkspace("home");
+    }
 
     if (reason === "hotplug" || reason === "manual") {
       // Delay rumble 450ms on hotplug so 8BitDo 2.4GHz RF handshake finishes before FF_RUMBLE packet is sent
@@ -496,17 +504,12 @@ export class ConsoleSupervisor {
       console.log(`[ember] TV screen -> ${tvNext} (wake reason=${reason})`);
     } else {
       // Activity wake (button/stick after idle): check live TV state if not already marked sleeping
-      const liveTv = this.phase === "sleeping" ? "OFF" : await this.tv.queryStatus();
-      if (this.phase === "sleeping" || liveTv !== "ON") {
+      const liveTv = wasSleeping ? "OFF" : await this.tv.queryStatus();
+      if (wasSleeping || liveTv !== "ON") {
         this.gamepad.rumble("wake");
         const tvNext = await this.tv.setScreen("on", true);
         console.log(`[ember] TV screen -> ${tvNext} (wake reason=activity)`);
       }
-    }
-
-    if (this.phase === "sleeping") {
-      this.phase = this.activeSession ? "quick-menu" : "home";
-      await this.sway.activateWorkspace("home");
     }
     this.emitState();
   }

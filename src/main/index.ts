@@ -22,7 +22,7 @@ protocol.registerSchemesAsPrivileged([
   }
 ]);
 
-const appRoot = process.env.EMBER_APP_ROOT || resolve(__dirname, "../..");
+const appRoot = process.env.EMBER_APP_ROOT || app.getAppPath();
 let mainWindow: BrowserWindow | null = null;
 let supervisor: ConsoleSupervisor | null = null;
 
@@ -105,6 +105,7 @@ async function createWindow(): Promise<void> {
   registerIpc(supervisor);
   await supervisor.start();
 
+  const preloadPath = resolve(appRoot, "dist/preload/index.cjs");
   mainWindow = new BrowserWindow({
     title: "Ember Console",
     width: 1920,
@@ -114,11 +115,16 @@ async function createWindow(): Promise<void> {
     autoHideMenuBar: true,
     backgroundColor: "#090b10",
     webPreferences: {
-      preload: resolve(__dirname, "../preload/index.cjs"),
+      preload: preloadPath,
+      sandbox: false,
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false
     }
+  });
+
+  mainWindow.webContents.on("preload-error", (_event, path, error) => {
+    console.error(`[ember] preload-error (${path}):`, error);
   });
 
   const devUrl = process.env.EMBER_DEV_URL;
