@@ -26,7 +26,7 @@ export class TvPowerCtl {
     return this.lastKnownState;
   }
 
-  async setScreen(mode: "on" | "off"): Promise<"ON" | "OFF" | "UNKNOWN"> {
+  async setScreen(mode: "on" | "off", ensureHdmiForeground = false): Promise<"ON" | "OFF" | "UNKNOWN"> {
     if (this.inFlight) {
       await this.inFlight.catch(() => {});
     }
@@ -35,15 +35,31 @@ export class TvPowerCtl {
         const url = `${this.baseUrl}/adb/screen?target=${encodeURIComponent(this.target)}&mode=${mode}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
         if (res.ok) {
-          const body = (await res.json()) as { currentState?: string };
+          const body = (await res.json()) as { previousState?: string; currentState?: string; changed?: boolean };
           if (body.currentState === "ON" || body.currentState === "OFF") {
             this.lastKnownState = body.currentState;
           } else {
             this.lastKnownState = mode === "on" ? "ON" : "OFF";
           }
+
+          // If TV was ALREADY ON (e.g. sitting on Xiaomi PatchWall launcher instead of HDMI 1),
+          // ensure ExternalSourceActivity (HDMI 1, port 23) is foreground without causing any flash if already active!
+          if (mode === "on" && ensureHdmiForeground && body.previousState === "ON") {
+            await fetch(`${this.baseUrl}/adb/exec`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                target: this.target,
+                command:
+                  "dumpsys activity activities | grep -q 'com.xiaomi.mitv.tvplayer.ExternalSourceActivity' || am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY -n com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity --ei input 23",
+                timeout: "4s"
+              }),
+              signal: AbortSignal.timeout(5000)
+            }).catch(() => {});
+          }
         }
-      } catch {
-        // ignore network/groot offline errors
+      } catch (err) {
+        console.error(`[ember] TvPowerCtl.setScreen(${mode}) error:`, err);
       }
       return this.lastKnownState;
     })();

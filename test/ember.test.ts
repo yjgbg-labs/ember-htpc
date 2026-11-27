@@ -12,6 +12,7 @@ import {
   EV_ABS,
   EV_KEY,
   EvdevStateMachine,
+  isDockedChargerIdlePresent,
   type GamepadSignal
 } from "../src/main/gamepad";
 import {
@@ -144,15 +145,35 @@ describe("EvdevStateMachine: wake, short Guide, long Guide sleep, Select+Start c
     machine.feedBuffer(makeEvdevFrame(EV_KEY, BTN_SELECT, 0), 24, 4320);
     expect(signals).toEqual([{ kind: "toggle-quick-menu" }]);
 
-    // Post-sleep 3s cooldown ignores spurious wake
+    // Post-sleep cooldown suppresses accidental button-release activity wake, while physical hotplug pickup ALWAYS wakes!
     signals.length = 0;
-    machine.markJustSlept(10_000, 3000);
-    machine.notifyHotplugAdd(11_000);
-    expect(signals.length).toBe(0);
-    machine.notifyHotplugAdd(13_500);
+    machine.notifyDocked(10_000);
+    expect(signals).toEqual([{ kind: "sleep-and-pause", reason: "dock" }]);
+
+    signals.length = 0;
+    machine.feedBuffer(makeEvdevFrame(EV_KEY, BTN_SOUTH, 1), 24, 11_000);
+    expect(signals.filter((s) => s.kind === "wake").length).toBe(0);
+
+    // Physical pickup off dock wakes immediately even within cooldown window
+    machine.notifyHotplugAdd(11_200);
     expect(signals).toEqual([{ kind: "wake", reason: "hotplug" }]);
 
     machine.dispose();
+  });
+
+  test("detects 8BitDo charging dock IDLE USB state (2dc8:3109) accurately", () => {
+    const tmpRoot = `/tmp/ember-usb-test-${process.pid}`;
+    const { mkdirSync, writeFileSync, rmSync } = require("node:fs");
+    rmSync(tmpRoot, { recursive: true, force: true });
+    mkdirSync(`${tmpRoot}/1-4`, { recursive: true });
+    writeFileSync(`${tmpRoot}/1-4/idVendor`, "2dc8\n");
+    writeFileSync(`${tmpRoot}/1-4/idProduct`, "3106\n");
+    expect(isDockedChargerIdlePresent(tmpRoot)).toBe(false);
+
+    writeFileSync(`${tmpRoot}/1-4/idProduct`, "3109\n");
+    writeFileSync(`${tmpRoot}/1-4/product`, "IDLE\n");
+    expect(isDockedChargerIdlePresent(tmpRoot)).toBe(true);
+    rmSync(tmpRoot, { recursive: true, force: true });
   });
 });
 

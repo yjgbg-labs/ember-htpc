@@ -456,10 +456,13 @@ export class ConsoleSupervisor {
     this.emitState();
   }
 
-  async sleepAndPause(): Promise<void> {
-    // 1. Tactile confirmation BEFORE freezing/sleeping
-    this.gamepad.rumble("sleep");
-    this.gamepad.machine.markJustSlept(Date.now(), 3200);
+  async sleepAndPause(reason: "chord" | "dock" | "manual" = "manual"): Promise<void> {
+    console.log(`[ember] sleepAndPause triggered (reason=${reason}, phase=${this.phase})`);
+    // 1. Tactile confirmation when controller is still in hand (chord/manual)
+    if (reason !== "dock") {
+      this.gamepad.rumble("sleep");
+    }
+    this.gamepad.machine.markJustSlept(Date.now(), 2500);
 
     // 2. If currently in-game, freeze the game and switch to home (so waking up lands safely on the paused drawer!)
     if (this.activeSession && this.activeSession.status === "running") {
@@ -478,17 +481,27 @@ export class ConsoleSupervisor {
     // 3. Turn off Xiaomi TV backlight via Groot ADB (keep Sway HDMI signal alive for 0s wake!)
     this.phase = "sleeping";
     this.emitState();
-    await this.tv.setScreen("off");
+    const tvNext = await this.tv.setScreen("off");
+    console.log(`[ember] TV screen -> ${tvNext} (sleep complete)`);
     this.emitState();
   }
 
-  async wakeTv(): Promise<void> {
-    const prevPhase = this.phase;
-    const prevTv = this.tv.state;
+  async wakeTv(reason: "hotplug" | "activity" | "manual" = "manual"): Promise<void> {
+    console.log(`[ember] wakeTv triggered (reason=${reason}, phase=${this.phase})`);
 
-    if (prevPhase === "sleeping" || prevTv !== "ON") {
-      this.gamepad.rumble("wake");
-      await this.tv.setScreen("on");
+    if (reason === "hotplug" || reason === "manual") {
+      // Delay rumble 450ms on hotplug so 8BitDo 2.4GHz RF handshake finishes before FF_RUMBLE packet is sent
+      this.gamepad.rumble("wake", reason === "hotplug" ? 450 : 0);
+      const tvNext = await this.tv.setScreen("on", true);
+      console.log(`[ember] TV screen -> ${tvNext} (wake reason=${reason})`);
+    } else {
+      // Activity wake (button/stick after idle): check live TV state if not already marked sleeping
+      const liveTv = this.phase === "sleeping" ? "OFF" : await this.tv.queryStatus();
+      if (this.phase === "sleeping" || liveTv !== "ON") {
+        this.gamepad.rumble("wake");
+        const tvNext = await this.tv.setScreen("on", true);
+        console.log(`[ember] TV screen -> ${tvNext} (wake reason=activity)`);
+      }
     }
 
     if (this.phase === "sleeping") {
@@ -529,17 +542,17 @@ export class ConsoleSupervisor {
   private async handleGamepadSignal(sig: GamepadSignal): Promise<void> {
     switch (sig.kind) {
       case "wake":
-        await this.wakeTv();
+        await this.wakeTv(sig.reason);
         break;
       case "toggle-quick-menu":
         if (this.phase === "sleeping") {
-          await this.wakeTv();
+          await this.wakeTv("manual");
         } else {
           await this.openQuickMenu();
         }
         break;
       case "sleep-and-pause":
-        await this.sleepAndPause();
+        await this.sleepAndPause(sig.reason);
         break;
       case "nav":
         for (const listener of this.navListeners) {

@@ -31,7 +31,7 @@ export const BTN_DPAD_RIGHT = 0x223; // 547
 export type GamepadSignal =
   | { kind: "wake"; reason: "hotplug" | "activity" }
   | { kind: "toggle-quick-menu" }
-  | { kind: "sleep-and-pause" }
+  | { kind: "sleep-and-pause"; reason: "chord" | "dock" }
   | { kind: "nav"; action: NavAction };
 
 export interface EvdevMachineCallbacks {
@@ -67,14 +67,20 @@ export class EvdevStateMachine {
 
   constructor(private readonly cb: EvdevMachineCallbacks) {}
 
-  markJustSlept(nowMs = Date.now(), cooldownMs = 3000): void {
+  markJustSlept(nowMs = Date.now(), cooldownMs = 2500): void {
     this.sleepCooldownUntilMs = nowMs + cooldownMs;
   }
 
+  /** Physical controller pickup / USB hotplug ALWAYS wakes immediately (never suppressed by button-release cooldown). */
   notifyHotplugAdd(nowMs = Date.now()): void {
-    if (nowMs < this.sleepCooldownUntilMs) return;
     this.lastActivityMs = nowMs;
     this.cb.onSignal({ kind: "wake", reason: "hotplug" });
+  }
+
+  /** Controller placed back onto charging dock (e.g. 8BitDo 2dc8:3106 -> 2dc8:3109 IDLE). */
+  notifyDocked(nowMs = Date.now()): void {
+    this.markJustSlept(nowMs, 2500);
+    this.cb.onSignal({ kind: "sleep-and-pause", reason: "dock" });
   }
 
   dispose(): void {
@@ -122,7 +128,7 @@ export class EvdevStateMachine {
         this.modeTimer = setTimeout(() => {
           if (this.modeDownAt !== null && !this.modeLongFired) {
             this.modeLongFired = true;
-            this.cb.onSignal({ kind: "sleep-and-pause" });
+            this.cb.onSignal({ kind: "sleep-and-pause", reason: "chord" });
           }
         }, this.longPressMs);
       } else if (value === 0 && this.modeDownAt !== null) {
@@ -136,7 +142,7 @@ export class EvdevStateMachine {
         }
         if (!alreadyLong) {
           if (elapsed >= this.longPressMs) {
-            this.cb.onSignal({ kind: "sleep-and-pause" });
+            this.cb.onSignal({ kind: "sleep-and-pause", reason: "chord" });
           } else {
             this.cb.onSignal({ kind: "toggle-quick-menu" });
           }
@@ -157,7 +163,7 @@ export class EvdevStateMachine {
         this.chordTimer = setTimeout(() => {
           if (this.chordActive && !this.chordLongFired) {
             this.chordLongFired = true;
-            this.cb.onSignal({ kind: "sleep-and-pause" });
+            this.cb.onSignal({ kind: "sleep-and-pause", reason: "chord" });
           }
         }, this.longPressMs);
         return;
@@ -291,7 +297,13 @@ function inspectJoystickEventNode(eventName: string): { devPath: string; name: s
     // Check uevent or capabilities/key + abs to confirm it is a gamepad/joystick (exclude keyboards/audio jacks)
     const name = existsSync(`${sysBase}/name`) ? readFileSync(`${sysBase}/name`, "utf8").trim() : eventName;
     const lower = name.toLowerCase();
-    if (lower.includes("hd-audio") || lower.includes("power button") || lower.includes("video bus") || lower.includes("keyboard")) {
+    if (
+      lower.includes("idle") ||
+      lower.includes("hd-audio") ||
+      lower.includes("power button") ||
+      lower.includes("video bus") ||
+      lower.includes("keyboard")
+    ) {
       return null;
     }
     // Check if an associated js* node exists under /sys/class/input/<event>/device/
@@ -311,12 +323,46 @@ function inspectJoystickEventNode(eventName: string): { devPath: string; name: s
   }
 }
 
+/**
+ * Detect whether an 8BitDo wireless charging dock receiver has transitioned to its docked IDLE state
+ * (`idVendor=2dc8`, `idProduct=3109` or `product="IDLE"` under `/sys/bus/usb/devices`).
+ */
+export function isDockedChargerIdlePresent(sysUsbBase = "/sys/bus/usb/devices"): boolean {
+  if (!existsSync(sysUsbBase)) return false;
+  try {
+    for (const entry of readdirSync(sysUsbBase)) {
+      const dir = join(sysUsbBase, entry);
+      const vendorPath = join(dir, "idVendor");
+      const productPath = join(dir, "idProduct");
+      if (!existsSync(vendorPath) || !existsSync(productPath)) continue;
+      const vendor = readFileSync(vendorPath, "utf8").trim().toLowerCase();
+      const product = readFileSync(productPath, "utf8").trim().toLowerCase();
+      if (vendor === "2dc8" && product === "3109") {
+        return true;
+      }
+      if (vendor === "2dc8") {
+        const prodNamePath = join(dir, "product");
+        if (existsSync(prodNamePath)) {
+          const prodName = readFileSync(prodNamePath, "utf8").trim().toUpperCase();
+          if (prodName === "IDLE") return true;
+        }
+      }
+    }
+  } catch {
+    // ignore transient sysfs removal races
+  }
+  return false;
+}
+
 export class GamepadEngine {
   readonly machine: EvdevStateMachine;
   private readonly openDevices = new Map<string, OpenGamepadDevice>();
   private watcher: FSWatcher | null = null;
-  private rescanTimer: ReturnType<typeof setTimeout> | null = null;
+  private scanTimers = new Set<ReturnType<typeof setTimeout>>();
+  private dockTimers = new Set<ReturnType<typeof setTimeout>>();
   private started = false;
+  private initialScanComplete = false;
+  private dockFiredForCurrentDisconnect = false;
 
   constructor(
     callbacks: EvdevMachineCallbacks,
@@ -329,16 +375,14 @@ export class GamepadEngine {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.scanDevices(false);
+    this.scanDevices();
+    this.initialScanComplete = true;
 
     if (existsSync("/dev/input")) {
       try {
         this.watcher = watch("/dev/input", (_eventType, filename) => {
-          if (filename && filename.startsWith("event")) {
-            if (this.rescanTimer) clearTimeout(this.rescanTimer);
-            // Wait 120ms for udev permissions (plugdev 0660) to settle on newly enumerated USB dongle
-            this.rescanTimer = setTimeout(() => this.scanDevices(true), 120);
-          }
+          if (!filename || (!filename.startsWith("event") && !filename.startsWith("js"))) return;
+          this.scheduleHotplugRescans();
         });
       } catch {
         // ignore if /dev/input not watchable in test environment
@@ -352,10 +396,8 @@ export class GamepadEngine {
       this.watcher.close();
       this.watcher = null;
     }
-    if (this.rescanTimer) {
-      clearTimeout(this.rescanTimer);
-      this.rescanTimer = null;
-    }
+    this.clearTimers(this.scanTimers);
+    this.clearTimers(this.dockTimers);
     for (const dev of this.openDevices.values()) {
       dev.closed = true;
       try {
@@ -368,35 +410,94 @@ export class GamepadEngine {
     this.machine.dispose();
   }
 
+  private clearTimers(set: Set<ReturnType<typeof setTimeout>>): void {
+    for (const t of set) clearTimeout(t);
+    set.clear();
+  }
+
+  /**
+   * Schedule staggered rescans across 120ms..1400ms so udev permission settling (`0660 root:plugdev`)
+   * and xpad RF initialization (`magic message: -32`) never drop a hotplug wake signal!
+   */
+  private scheduleHotplugRescans(): void {
+    this.clearTimers(this.scanTimers);
+    for (const delayMs of [120, 350, 700, 1200]) {
+      const timer = setTimeout(() => {
+        this.scanTimers.delete(timer);
+        this.scanDevices();
+      }, delayMs);
+      this.scanTimers.add(timer);
+    }
+  }
+
+  /**
+   * When all active gamepads disconnect, probe sysfs USB devices over the next ~1.5s to see if the
+   * controller was placed onto its charging dock (`2dc8:3109 Product: IDLE`).
+   */
+  private scheduleDockIdleProbes(): void {
+    this.clearTimers(this.dockTimers);
+    this.dockFiredForCurrentDisconnect = false;
+    for (const delayMs of [450, 850, 1400]) {
+      const timer = setTimeout(() => {
+        this.dockTimers.delete(timer);
+        if (!this.started || this.dockFiredForCurrentDisconnect || this.openDevices.size > 0) return;
+        if (isDockedChargerIdlePresent()) {
+          this.dockFiredForCurrentDisconnect = true;
+          this.clearTimers(this.dockTimers);
+          console.log("[ember] controller placed on charging dock (2dc8:3109 IDLE) -> sleep-and-pause");
+          this.machine.notifyDocked();
+        }
+      }, delayMs);
+      this.dockTimers.add(timer);
+    }
+  }
+
   get status(): { connected: boolean; name?: string } {
     const first = this.openDevices.values().next().value as OpenGamepadDevice | undefined;
     return first ? { connected: true, name: first.name } : { connected: false };
   }
 
   /** Trigger tactile rumble pulse(s) on the active controller if supported. */
-  rumble(kind: "wake" | "sleep" | "tap"): void {
-    const first = this.openDevices.values().next().value as OpenGamepadDevice | undefined;
-    if (!first || !existsSync(this.rumbleBinaryPath)) return;
+  rumble(kind: "wake" | "sleep" | "tap", delayMs = 0): void {
+    const invoke = () => {
+      const first = this.openDevices.values().next().value as OpenGamepadDevice | undefined;
+      if (!first || !existsSync(this.rumbleBinaryPath)) return;
 
-    const params: Record<typeof kind, [number, number, number, number, number]> = {
-      wake: [18000, 32000, 65, 1, 0],
-      sleep: [28000, 40000, 75, 2, 65],
-      tap: [10000, 18000, 35, 1, 0]
+      const params: Record<typeof kind, [number, number, number, number, number]> = {
+        wake: [20000, 34000, 75, 1, 0],
+        sleep: [28000, 40000, 75, 2, 65],
+        tap: [10000, 18000, 35, 1, 0]
+      };
+      const [strong, weak, dur, pulses, gap] = params[kind];
+      try {
+        const child = spawn(
+          this.rumbleBinaryPath,
+          [first.devPath, String(strong), String(weak), String(dur), String(pulses), String(gap)],
+          { stdio: "ignore", detached: true }
+        );
+        child.unref();
+      } catch {
+        // ignore rumble errors
+      }
     };
-    const [strong, weak, dur, pulses, gap] = params[kind];
-    try {
-      const child = spawn(
-        this.rumbleBinaryPath,
-        [first.devPath, String(strong), String(weak), String(dur), String(pulses), String(gap)],
-        { stdio: "ignore", detached: true }
-      );
-      child.unref();
-    } catch {
-      // ignore rumble errors
+
+    if (delayMs > 0) {
+      setTimeout(invoke, delayMs);
+    } else {
+      invoke();
     }
   }
 
-  private scanDevices(isHotplug: boolean): void {
+  private handleAllControllersDisconnected(lastName: string): void {
+    console.log(`[ember] controller disconnected: ${lastName}`);
+    const st = this.status;
+    this.onDevicesChanged(st.connected, st.name);
+    if (this.initialScanComplete) {
+      this.scheduleDockIdleProbes();
+    }
+  }
+
+  private scanDevices(): void {
     if (!this.started || !existsSync("/dev/input")) return;
     let entries: string[] = [];
     try {
@@ -406,7 +507,7 @@ export class GamepadEngine {
     }
 
     const currentSet = new Set(entries);
-    let changed = false;
+    let removedLastName: string | null = null;
 
     for (const [evName, dev] of this.openDevices.entries()) {
       if (!currentSet.has(evName)) {
@@ -417,11 +518,11 @@ export class GamepadEngine {
           // ignore
         }
         this.openDevices.delete(evName);
-        changed = true;
+        removedLastName = dev.name;
       }
     }
 
-    let newlyAdded = false;
+    let newlyAdded: OpenGamepadDevice | null = null;
     for (const evName of entries) {
       if (this.openDevices.has(evName)) continue;
       const meta = inspectJoystickEventNode(evName);
@@ -438,22 +539,28 @@ export class GamepadEngine {
         };
         this.openDevices.set(evName, dev);
         this.pumpDevice(dev);
-        changed = true;
-        newlyAdded = true;
+        newlyAdded = dev;
       } catch {
-        // permission may still be settling; retry once shortly
-        if (isHotplug) {
-          setTimeout(() => this.scanDevices(false), 350);
-        }
+        // udev permissions still settling; staggered scanTimers will retry automatically
       }
     }
 
-    if (changed) {
+    if (newlyAdded) {
+      this.clearTimers(this.dockTimers);
+      this.dockFiredForCurrentDisconnect = false;
       const st = this.status;
       this.onDevicesChanged(st.connected, st.name);
-    }
-    if (isHotplug && newlyAdded) {
-      this.machine.notifyHotplugAdd();
+      if (this.initialScanComplete) {
+        console.log(`[ember] controller hotplug connected: ${newlyAdded.name} (${newlyAdded.devPath}) -> wake`);
+        this.machine.notifyHotplugAdd();
+      } else {
+        console.log(`[ember] controller attached at startup: ${newlyAdded.name} (${newlyAdded.devPath})`);
+      }
+    } else if (removedLastName !== null && this.openDevices.size === 0) {
+      this.handleAllControllersDisconnected(removedLastName);
+    } else if (removedLastName !== null) {
+      const st = this.status;
+      this.onDevicesChanged(st.connected, st.name);
     }
   }
 
@@ -470,9 +577,13 @@ export class GamepadEngine {
           } catch {
             // ignore
           }
-          this.openDevices.delete(dev.eventName);
-          const st = this.status;
-          this.onDevicesChanged(st.connected, st.name);
+          const wasPresent = this.openDevices.delete(dev.eventName);
+          if (wasPresent && this.openDevices.size === 0) {
+            this.handleAllControllersDisconnected(dev.name);
+          } else if (wasPresent) {
+            const st = this.status;
+            this.onDevicesChanged(st.connected, st.name);
+          }
           return;
         }
         this.machine.feedBuffer(buf, bytesRead, Date.now());
