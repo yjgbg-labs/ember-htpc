@@ -1,0 +1,38 @@
+{
+  "name": "ember-shell",
+  "productName": "Ember Console",
+  "desktopName": "ember-shell.desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ember Living-Room Console OS Shell (Electron + Sway + Gamescope + evdev)",
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:main": "bun build src/main/index.ts --target=node --format=cjs --external electron --outfile dist/main/index.cjs && bun build src/preload/index.ts --target=node --format=cjs --external electron --outfile dist/preload/index.cjs",
+    "build:renderer": "vite build",
+    "build:native": "mkdir -p dist/bin && cc -O2 -Wall -Wextra desktop/ember-rumble.c -o dist/bin/ember-rumble && cp desktop/ember-gamescope dist/bin/ember-gamescope && chmod 755 dist/bin/ember-gamescope",
+    "build": "bun run typecheck && bun run build:native && bun run build:main && bun run build:renderer",
+    "test": "bun test test"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/bun": "^1.2.14",
+    "@types/node": "^22.15.21",
+    "@types/react": "^19.1.5",
+    "@types/react-dom": "^19.1.5",
+    "@vitejs/plugin-react": "^4.5.0",
+    "electron": "^36.3.2",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  },
+  "trustedDependencies": [
+    "electron"
+  ]
+}

@@ -1,0 +1,94 @@
+[settings]
+jobs = 4
+
+[tasks.test]
+run = '''
+set -eu
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+bun run typecheck
+bun test test
+'''
+
+[tasks.build]
+depends = ["test"]
+run = '''
+set -eu
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+if [ ! -x node_modules/electron/dist/electron ]; then
+  bun run node_modules/electron/install.js
+fi
+bun run build:native
+bun run build:main
+bun run build:renderer
+test -x node_modules/electron/dist/electron
+test -x dist/bin/ember-rumble
+test -x dist/bin/ember-gamescope
+test -s dist/main/index.cjs
+test -s dist/preload/index.cjs
+test -s dist/renderer/index.html
+'''
+
+[tasks.deploy]
+depends = ["build"]
+run = '''
+set -eu
+set -a
+. ./config.env
+set +a
+
+[ "${CHECK_ONLY:-0}" != 1 ] || exit 0
+
+mkdir -p "$EMBER_INSTALL_ROOT" "$EMBER_CONFIG_DIR" "$HOME/.local/bin" "$SYSTEMD_UNIT_DIR"
+ln -sfn "$PWD" "$EMBER_INSTALL_ROOT/current"
+install -m 755 dist/bin/ember-gamescope "$HOME/.local/bin/ember-gamescope"
+install -m 755 dist/bin/ember-rumble "$HOME/.local/bin/ember-rumble"
+chmod 755 desktop/ember-shell.sh desktop/sway.sh desktop/session-env.sh
+
+cat > "$SYSTEMD_UNIT_DIR/ember-shell.service" <<EOF
+# Managed by ember deployment
+[Unit]
+Description=Ember Living-Room Console Shell
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=$EMBER_INSTALL_ROOT/current
+Environment="EMBER_APP_ROOT=$EMBER_INSTALL_ROOT/current"
+Environment="EMBER_CONFIG_DIR=$EMBER_CONFIG_DIR"
+Environment="GROOT_BASE_URL=$GROOT_BASE_URL"
+Environment="EMBER_TV_TARGET=$EMBER_TV_TARGET"
+Environment="PATH=$HOME/.bun/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
+ExecStart=/bin/sh $EMBER_INSTALL_ROOT/current/desktop/ember-shell.sh
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemd-analyze --user verify "$SYSTEMD_UNIT_DIR/ember-shell.service" || true
+
+# Apply Sway window placement rules dynamically onto the live Sway session if active
+if [ -S "$EMBER_SWAYSOCK" ]; then
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="^ember-shell$"] workspace home' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [class="^ember-shell$"] workspace home' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="^ember-shell$"] move container to workspace home, fullscreen enable' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [class="^ember-shell$"] move container to workspace home, fullscreen enable' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi)$"] workspace game' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi)$"] move container to workspace game, fullscreen enable' >/dev/null || true
+fi
+
+systemctl --user daemon-reload
+# Stop legacy kiosk browser cleanly so Ember owns workspace home exclusively
+if systemctl --user is-active --quiet groot-htpc-kiosk.service; then
+  systemctl --user disable --now groot-htpc-kiosk.service
+fi
+systemctl --user enable "$SYSTEMD_UNIT_DIR/ember-shell.service" || systemctl --user enable ember-shell.service
+systemctl --user reset-failed ember-shell.service || true
+systemctl --user restart ember-shell.service
+sleep 3
+test "$(systemctl --user is-active ember-shell.service)" = "active"
+printf 'Deployed Ember shell (%s)\n' "$EMBER_INSTALL_ROOT/current"
+'''
