@@ -174,11 +174,13 @@ export class SwayClient {
     await this.request(SWAY_RUN_COMMAND, cmd);
   }
 
-  async activateWorkspace(workspace: "home" | "game" | "__background"): Promise<void> {
+  async activateWorkspace(workspace: "home" | "game" | "cast" | "__background"): Promise<void> {
     await this.command(`workspace ${workspace}`);
     if (workspace === "home") {
       await this.command('[app_id="^ember-shell$"] fullscreen enable, focus').catch(() => {});
       await this.command('[class="^ember-shell$"] fullscreen enable, focus').catch(() => {});
+    } else if (workspace === "cast") {
+      await this.command('[app_id="^ember-cast$"] fullscreen enable, focus').catch(() => {});
     }
   }
 

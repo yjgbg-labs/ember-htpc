@@ -49,7 +49,7 @@ export interface GameItem {
   id: string; // "steam:<appid>" | "custom:<id>" | "media:<id>"
   source: "steam" | "custom" | "media";
   category: "game" | "media";
-  mediaKind?: "qishui" | "tencent" | "wiliwili";
+  mediaKind?: "qishui" | "tencent" | "wiliwili" | "cast";
   steamAppId?: string;
   title: string;
   subtitle: string;
@@ -86,6 +86,23 @@ export interface AudioState {
 
 export type ConsolePhase = "home" | "in-game" | "quick-menu" | "sleeping";
 
+export interface CastReceiverState {
+  online: boolean;
+  deviceName: string;
+  ip: string;
+  port: number;
+  active: boolean;
+  phase: "idle" | "loading" | "playing" | "paused" | "error";
+  title: string;
+  sourceApp?: string;
+  url?: string;
+  position: number;
+  duration: number;
+  volume: number;
+  muted: boolean;
+  error?: string;
+}
+
 export interface ConsoleStateSnapshot {
   phase: ConsolePhase;
   tvScreen: "ON" | "OFF" | "UNKNOWN";
@@ -93,6 +110,7 @@ export interface ConsoleStateSnapshot {
   gamepadName?: string;
   games: GameItem[];
   activeSession: ActiveSession | null;
+  cast: CastReceiverState;
   audio: AudioState;
   notice?: string;
 }
@@ -198,6 +216,7 @@ export interface EmberApi {
   mediaDetail(provider: "qishui" | "tencent", id: string): Promise<MediaDetailResult>;
   mediaPlaySong(id: string): Promise<MediaAudioStream>;
   mediaLaunchTencentVideo(cid: string, vid?: string, title?: string): Promise<void>;
+  castControl(action: "toggle" | "pause" | "resume" | "stop" | "focus", value?: number): Promise<void>;
   onStateChange(cb: (state: ConsoleStateSnapshot) => void): () => void;
   onNavInput(cb: (nav: NavAction) => void): () => void;
 }

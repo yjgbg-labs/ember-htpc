@@ -14,6 +14,7 @@ import {
   type NavAction
 } from "../shared/ipc";
 import { AudioBusCtl, HTPC_VIRTUAL_SINK } from "./audio";
+import { CastReceiver } from "./cast-receiver";
 import { GamepadEngine, resolveDefaultRumbleBinary, type GamepadSignal } from "./gamepad";
 import { MediaHub } from "./media-hub";
 import {
@@ -44,6 +45,7 @@ const execFileAsync = promisify(execFile);
 
 export class ConsoleSupervisor {
   readonly media: MediaHub;
+  readonly cast: CastReceiver;
   private readonly store: ConfigStore;
   private readonly sway: SwayClient;
   private readonly audio: AudioBusCtl;
@@ -52,6 +54,9 @@ export class ConsoleSupervisor {
 
   private phase: ConsolePhase = "home";
   private activeSession: ActiveSession | null = null;
+  private castInForeground = false;
+  private lastCastEmitAt = 0;
+  private lastCastPhase = "";
   private latestCaptureBuffer: Buffer | null = null;
   private notice: string | undefined;
   private cefOwnedCache: CefOwnedAppEntry[] = [];
@@ -71,13 +76,36 @@ export class ConsoleSupervisor {
     this.audio = new AudioBusCtl();
     this.tv = new TvPowerCtl();
 
+    this.cast = new CastReceiver({
+      onCastStart: async () => {
+        await this.onIncomingCastStarted();
+      },
+      onCastStateChange: (castState) => {
+        const now = Date.now();
+        const phaseChanged = `${castState.active}:${castState.phase}:${castState.title}` !== this.lastCastPhase;
+        if (phaseChanged || now - this.lastCastEmitAt >= 950) {
+          this.lastCastPhase = `${castState.active}:${castState.phase}:${castState.title}`;
+          this.lastCastEmitAt = now;
+          this.emitState();
+        }
+      },
+      onCastStop: async () => {
+        this.castInForeground = false;
+        if (this.phase !== "sleeping") {
+          this.phase = "home";
+          await this.sway.activateWorkspace("home");
+        }
+        this.emitState();
+      }
+    });
+
     this.gamepad = new GamepadEngine(
       {
-        // Also emit nav signals when Tencent web player is active so D-pad/A controls video playback!
+        // Emit nav signals on home, quick-menu, Tencent web player, AND active DLNA/Tencent Cast player!
         isUiActive: () =>
           this.phase === "home" ||
           this.phase === "quick-menu" ||
-          (this.phase === "in-game" && this.activeSession?.gameId === "media:tencent"),
+          (this.phase === "in-game" && (this.activeSession?.gameId === "media:tencent" || this.castInForeground)),
         onSignal: (sig) => {
           void this.handleGamepadSignal(sig);
         }
@@ -104,7 +132,8 @@ export class ConsoleSupervisor {
     await Promise.allSettled([
       this.audio.refresh(),
       this.tv.queryStatus(),
-      this.syncSteamOwnedLibrary()
+      this.syncSteamOwnedLibrary(),
+      this.cast.start()
     ]);
 
     // Adopt any game already running on Sway `workspace game` (zero-interruption hot upgrades!)
@@ -126,6 +155,7 @@ export class ConsoleSupervisor {
     this.sway.stop();
     this.audio.stop();
     this.media.stop();
+    this.cast.stop();
   }
 
   private scheduleReconcile(delayMs = 120, checkLaunchTimeout = false): void {
@@ -234,8 +264,22 @@ export class ConsoleSupervisor {
     };
     const qishuiArt = toAsset("qishui.svg");
     const tencentArt = toAsset("tencent.svg");
+    const castArt = toAsset("cast.svg");
 
     return [
+      {
+        id: "media:cast",
+        source: "media",
+        category: "media",
+        mediaKind: "cast",
+        title: "无线投屏",
+        subtitle: "腾讯视频 · 哔哩哔哩 · 爱奇艺 · 手机一键投屏",
+        coverUrl: castArt,
+        heroUrl: castArt,
+        lastPlayedAt: this.store.getLastPlayed("media:cast"),
+        installed: true,
+        profile: { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false }
+      },
       {
         id: "media:qishui",
         source: "media",
@@ -364,6 +408,7 @@ export class ConsoleSupervisor {
       gamepadName: pad.name,
       games: this.listGames(),
       activeSession: this.activeSession ? { ...this.activeSession } : null,
+      cast: this.cast.current,
       audio: { ...this.audio.current },
       notice: this.notice
     };
@@ -728,9 +773,77 @@ export class ConsoleSupervisor {
     return this.activeSession?.heroUrl ?? this.activeSession?.coverUrl;
   }
 
+  private async onIncomingCastStarted(): Promise<void> {
+    await this.audio.ensureVirtualBus();
+    this.store.touchLastPlayed("media:cast");
+
+    // Auto-wake Xiaomi TV if sleeping when user casts from phone!
+    if (this.phase === "sleeping") {
+      await this.wakeTv("manual");
+    }
+
+    // Safely suspend any running game on workspace game so progress is preserved without quitting!
+    if (this.activeSession && this.activeSession.status === "running") {
+      if (this.activeSession.gameId === "media:tencent") {
+        await this.media.setTencentPaused(true);
+        this.activeSession.status = "suspended";
+      } else {
+        await this.audio.setGameTreeMuted(this.activeSession.rootPid, true);
+        signalProcessSet(this.collectActiveGamePids(), "SIGSTOP");
+        this.activeSession.status = "suspended";
+      }
+    }
+
+    this.castInForeground = true;
+    this.phase = "in-game";
+    await this.sway.activateWorkspace("cast");
+    setTimeout(() => {
+      if (this.castInForeground && this.phase === "in-game") {
+        void this.sway.activateWorkspace("cast");
+      }
+    }, 450);
+    this.emitState();
+  }
+
+  async controlCast(action: "toggle" | "pause" | "resume" | "stop" | "focus", _value?: number): Promise<void> {
+    switch (action) {
+      case "focus":
+        if (!this.cast.current.active) return;
+        this.castInForeground = true;
+        this.cast.resume();
+        this.phase = "in-game";
+        await this.sway.activateWorkspace("cast");
+        this.emitState();
+        break;
+      case "toggle":
+        this.cast.togglePause();
+        break;
+      case "pause":
+        this.cast.pause();
+        break;
+      case "resume":
+        this.cast.resume();
+        break;
+      case "stop":
+        await this.cast.stopCasting();
+        break;
+    }
+  }
+
   async openQuickMenu(): Promise<void> {
-    console.log(`[ember] openQuickMenu (phase=${this.phase}, active=${this.activeSession?.gameId ?? "none"})`);
-    if (!this.activeSession) {
+    console.log(
+      `[ember] openQuickMenu (phase=${this.phase}, active=${this.activeSession?.gameId ?? "none"}, cast=${this.cast.current.active})`
+    );
+    if (this.phase === "in-game" && this.castInForeground && this.cast.current.active) {
+      this.cast.pause();
+      this.phase = "quick-menu";
+      this.gamepad.rumble("tap");
+      await this.sway.activateWorkspace("home");
+      this.emitState();
+      return;
+    }
+
+    if (!this.activeSession && !this.cast.current.active) {
       this.phase = this.phase === "quick-menu" ? "home" : "quick-menu";
       this.gamepad.rumble("tap");
       await this.sway.activateWorkspace("home");
@@ -738,7 +851,7 @@ export class ConsoleSupervisor {
       return;
     }
 
-    if (this.phase === "in-game") {
+    if (this.phase === "in-game" && this.activeSession) {
       const backdrop = await this.captureBackdropIfPossible();
       if (this.activeSession.gameId === "media:tencent") {
         await this.media.setTencentPaused(true);
@@ -763,7 +876,13 @@ export class ConsoleSupervisor {
       if (Date.now() - this.lastWokeFromSleepAt < 1200) {
         return;
       }
-      await this.resumeGame();
+      if (this.castInForeground && this.cast.current.active) {
+        await this.controlCast("focus");
+      } else if (this.activeSession) {
+        await this.resumeGame();
+      } else {
+        await this.returnHomeKeepSuspended();
+      }
     } else if (this.phase === "home") {
       this.phase = "quick-menu";
       this.gamepad.rumble("tap");
@@ -783,6 +902,10 @@ export class ConsoleSupervisor {
       this.emitState();
       return;
     }
+    if (this.cast.current.active) {
+      this.cast.pause();
+    }
+    this.castInForeground = false;
 
     if (this.activeSession.gameId === "media:tencent") {
       await this.media.setTencentPaused(false);
@@ -857,6 +980,11 @@ export class ConsoleSupervisor {
       this.gamepad.rumble("sleep");
     }
     this.gamepad.machine.markJustSlept(Date.now(), 2500);
+
+    if (this.cast.current.active) {
+      this.cast.pause();
+      await this.sway.activateWorkspace("home");
+    }
 
     if (this.activeSession && this.activeSession.status === "running") {
       const backdrop = await this.captureBackdropIfPossible();
@@ -951,6 +1079,14 @@ export class ConsoleSupervisor {
         await this.sleepAndPause(sig.reason);
         break;
       case "nav":
+        if (this.phase === "in-game" && this.castInForeground && this.cast.current.active) {
+          if (sig.action === "cancel") {
+            await this.openQuickMenu();
+          } else {
+            this.cast.handleGamepadNav(sig.action);
+          }
+          return;
+        }
         if (this.phase === "in-game" && this.activeSession?.gameId === "media:tencent") {
           if (sig.action === "cancel") {
             await this.openQuickMenu();

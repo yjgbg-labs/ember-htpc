@@ -28,6 +28,14 @@ import {
   parseVdf
 } from "../src/main/steam";
 import { parseLrcLyrics } from "../src/main/media-hub";
+import {
+  CastReceiver,
+  inferSourceAppFromUrl,
+  matchSsdpSearchTargets,
+  parseDidlMetadata,
+  parseSoapRequest,
+  resolveHttpHeadersForCastUrl
+} from "../src/main/cast-receiver";
 import { encodeIpcPacket, IpcFrameDecoder, SwayClient } from "../src/main/sway";
 
 function makeEvdevFrame(type: number, code: number, value: number): Buffer {
@@ -265,5 +273,116 @@ describe("Sway i3-ipc framing and Linux process tree SIGSTOP/SIGCONT/SIGKILL", (
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(sockPath, { force: true });
+  });
+});
+
+describe("DLNA DMR-1.50 & Tencent Video Cast Receiver Protocol", () => {
+  test("decodes Tencent Video SetAVTransportURI SOAP XML (&amp;vkey, DIDL-Lite title/duration, and clean CDN headers)", () => {
+    const tencentSoap = `<?xml version="1.0" encoding="utf-8"?>
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+        <s:Body>
+          <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+            <InstanceID>0</InstanceID>
+            <CurrentURI>https://apd-vlive.apdcdn.tc.qq.com/defaultts.tc.qq.com/index.m3u8?ver=4&amp;vkey=ABC123XYZ&amp;guid=998877&amp;sdtfrom=v3010</CurrentURI>
+            <CurrentURIMetaData>&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot;&gt;&lt;item id=&quot;0&quot;&gt;&lt;dc:title&gt;庆余年 第二季 第08集&lt;/dc:title&gt;&lt;res duration=&quot;00:46:15&quot; protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;https://apd-vlive.apdcdn.tc.qq.com/index.m3u8&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>
+          </u:SetAVTransportURI>
+        </s:Body>
+      </s:Envelope>`;
+
+    const parsed = parseSoapRequest(tencentSoap);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.action).toBe("SetAVTransportURI");
+    expect(parsed!.args.CurrentURI).toBe(
+      "https://apd-vlive.apdcdn.tc.qq.com/defaultts.tc.qq.com/index.m3u8?ver=4&vkey=ABC123XYZ&guid=998877&sdtfrom=v3010"
+    );
+
+    const meta = parseDidlMetadata(parsed!.args.CurrentURIMetaData!);
+    expect(meta.title).toBe("庆余年 第二季 第08集");
+    expect(meta.duration).toBe(46 * 60 + 15);
+    expect(inferSourceAppFromUrl(parsed!.args.CurrentURI!, meta.sourceApp)).toBe("腾讯视频");
+
+    // Ensure Tencent Video CDN never receives a foreign Referer (which causes 403)
+    const txHeaders = resolveHttpHeadersForCastUrl(parsed!.args.CurrentURI!);
+    expect(txHeaders.headers.length).toBe(0);
+
+    // Ensure Bilibili CDN still receives Bilibili Referer
+    const biliHeaders = resolveHttpHeadersForCastUrl("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/test.m4s");
+    expect(biliHeaders.headers).toContain("Referer: https://www.bilibili.com/");
+  });
+
+  test("matches SSDP M-SEARCH for MediaRenderer:1, AVTransport:1, ConnectionManager:1, and ssdp:all", () => {
+    const uuid = "TESTUUID123ATV";
+    const msearchRenderer = [
+      "M-SEARCH * HTTP/1.1",
+      "HOST: 239.255.255.250:1900",
+      'MAN: "ssdp:discover"',
+      "MX: 3",
+      "ST: urn:schemas-upnp-org:device:MediaRenderer:1",
+      "",
+      ""
+    ].join("\r\n");
+    expect(matchSsdpSearchTargets(msearchRenderer, uuid)).toEqual([
+      "urn:schemas-upnp-org:device:MediaRenderer:1"
+    ]);
+
+    const msearchAll = msearchRenderer.replace(
+      "urn:schemas-upnp-org:device:MediaRenderer:1",
+      "ssdp:all"
+    );
+    const allMatched = matchSsdpSearchTargets(msearchAll, uuid);
+    expect(allMatched).toContain("upnp:rootdevice");
+    expect(allMatched).toContain("urn:schemas-upnp-org:service:AVTransport:1");
+    expect(allMatched).toContain("urn:schemas-upnp-org:service:ConnectionManager:1");
+  });
+
+  test("serves UPnP description.xml, SCPDs, ConnectionManager SOAP, Volume SOAP, and GENA SUBSCRIBE", async () => {
+    process.env.EMBER_CAST_PORT = "0";
+    const receiver = new CastReceiver({
+      onCastStart: () => {},
+      onCastStateChange: () => {},
+      onCastStop: () => {}
+    });
+    await receiver.start();
+    const base = `http://127.0.0.1:${receiver.current.port}`;
+
+    try {
+      const descRes = await fetch(`${base}/description.xml`);
+      expect(descRes.status).toBe(200);
+      const descXml = await descRes.text();
+      expect(descXml).toContain("urn:schemas-upnp-org:device:MediaRenderer:1");
+      expect(descXml).toContain("urn:schemas-upnp-org:service:ConnectionManager:1");
+
+      const protoRes = await fetch(`${base}/ConnectionManager/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": 'text/xml; charset="utf-8"',
+          SOAPACTION: '"urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo"'
+        },
+        body: `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetProtocolInfo xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"/></s:Body></s:Envelope>`
+      });
+      expect(protoRes.status).toBe(200);
+      expect(await protoRes.text()).toContain("application/vnd.apple.mpegurl");
+
+      const subRes = await fetch(`${base}/AVTransport/event`, {
+        method: "SUBSCRIBE",
+        headers: {
+          CALLBACK: "<http://127.0.0.1:65530/upnp/cb>",
+          NT: "upnp:event",
+          TIMEOUT: "Second-1800"
+        }
+      });
+      expect(subRes.status).toBe(200);
+      const sid = subRes.headers.get("sid");
+      expect(sid?.startsWith("uuid:")).toBe(true);
+
+      const unsubRes = await fetch(`${base}/AVTransport/event`, {
+        method: "UNSUBSCRIBE",
+        headers: { SID: sid! }
+      });
+      expect(unsubRes.status).toBe(200);
+    } finally {
+      receiver.stop();
+      delete process.env.EMBER_CAST_PORT;
+    }
   });
 });

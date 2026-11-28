@@ -40,6 +40,7 @@ const api: EmberApi = {
   mediaPlaySong: (id) => ipcRenderer.invoke("ember:mediaPlaySong", id),
   mediaLaunchTencentVideo: (cid, vid, title) =>
     ipcRenderer.invoke("ember:mediaLaunchTencentVideo", cid, vid, title),
+  castControl: (action, value) => ipcRenderer.invoke("ember:castControl", action, value),
   onStateChange: (cb: (state: ConsoleStateSnapshot) => void) => {
     const listener = (_event: unknown, state: ConsoleStateSnapshot) => cb(state);
     ipcRenderer.on("ember:state", listener);

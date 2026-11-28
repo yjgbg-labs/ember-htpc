@@ -94,6 +94,11 @@ function registerIpc(sup: ConsoleSupervisor): void {
   ipcMain.handle("ember:mediaLaunchTencentVideo", (_e, cid: string, vid?: string, title?: string) =>
     sup.launchTencentEpisode(cid, vid, title)
   );
+  ipcMain.handle(
+    "ember:castControl",
+    (_e, action: "toggle" | "pause" | "resume" | "stop" | "focus", value?: number) =>
+      sup.controlCast(action, value)
+  );
 
   sup.onStateChange((state) => {
     if (mainWindow && !mainWindow.isDestroyed()) {

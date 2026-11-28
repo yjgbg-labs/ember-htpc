@@ -83,12 +83,17 @@ if [ -S "$EMBER_SWAYSOCK" ]; then
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [class="(?i)^wiliwili$"] move container to workspace game, fullscreen enable' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [title="(?i)^wiliwili$"] workspace game' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [title="(?i)^wiliwili$"] move container to workspace game, fullscreen enable, focus' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="^ember-cast$"] workspace cast' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="^ember-cast$"] move container to workspace cast, fullscreen enable, focus' >/dev/null || true
 fi
 
 systemctl --user daemon-reload
-# Stop legacy kiosk browser cleanly so Ember owns workspace home exclusively
+# Stop legacy kiosk browser & legacy htpc-next cast daemon cleanly so Ember owns home & DLNA 9960/1900 exclusively
 if systemctl --user is-active --quiet groot-htpc-kiosk.service; then
   systemctl --user disable --now groot-htpc-kiosk.service
+fi
+if systemctl --user is-active --quiet groot-htpc-next.service; then
+  systemctl --user disable --now groot-htpc-next.service
 fi
 systemctl --user enable "$SYSTEMD_UNIT_DIR/ember-shell.service" || systemctl --user enable ember-shell.service
 systemctl --user reset-failed ember-shell.service || true

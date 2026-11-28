@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Cast,
   Download,
   Flame,
   Gamepad2,
@@ -30,6 +31,7 @@ import {
   type MediaCardItem,
   type NavAction
 } from "../shared/ipc";
+import { CastView } from "./CastView";
 import { QishuiView } from "./QishuiView";
 import { TencentView } from "./TencentView";
 
@@ -73,12 +75,25 @@ export function App() {
     gamepadConnected: false,
     games: [],
     activeSession: null,
+    cast: {
+      online: false,
+      deviceName: "栖间投屏",
+      ip: "127.0.0.1",
+      port: 9960,
+      active: false,
+      phase: "idle",
+      title: "等待手机投屏",
+      position: 0,
+      duration: 0,
+      volume: 85,
+      muted: false
+    },
     audio: { sinkName: "栖间 HTPC", volumePercent: 65, muted: false }
   });
 
   const [tab, setTab] = useState<CategoryTab>("all");
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [subView, setSubView] = useState<"none" | "qishui" | "tencent">("none");
+  const [subView, setSubView] = useState<"none" | "qishui" | "tencent" | "cast">("none");
   const [drawerOpenLocal, setDrawerOpenLocal] = useState(false);
   const [drawerIndex, setDrawerIndex] = useState(0);
   const [profileModalGame, setProfileModalGame] = useState<GameItem | null>(null);
@@ -207,6 +222,10 @@ export function App() {
   }, []);
 
   const activateItem = useCallback((game: GameItem) => {
+    if (game.id === "media:cast") {
+      setSubView("cast");
+      return;
+    }
     if (game.id === "media:qishui") {
       setSubView("qishui");
       return;
@@ -231,15 +250,18 @@ export function App() {
   const closeDrawer = useCallback(async () => {
     setDrawerOpenLocal(false);
     if (snap.phase === "quick-menu") {
-      if (snap.activeSession) {
+      if (snap.cast.active) {
+        await window.ember.castControl("focus");
+      } else if (snap.activeSession) {
         await window.ember.resumeGame();
       } else {
         await window.ember.returnHomeKeepSuspended();
       }
     }
-  }, [snap.phase, snap.activeSession]);
+  }, [snap.phase, snap.cast.active, snap.activeSession]);
 
   const drawerActions = useMemo(() => {
+    const hasCast = Boolean(snap.cast.active);
     const hasGame = Boolean(snap.activeSession);
     const isQuitting = snap.activeSession?.status === "quitting";
     const items: {
@@ -250,6 +272,28 @@ export function App() {
       onConfirm?: () => void;
       onLeftRight?: (dir: -1 | 1) => void;
     }[] = [];
+
+    if (hasCast) {
+      items.push({
+        id: "cast-resume",
+        label: "返回投屏画面",
+        sub: `正在投屏：《${snap.cast.title}》`,
+        onConfirm: () => {
+          setDrawerOpenLocal(false);
+          void window.ember.castControl("focus");
+        }
+      });
+      items.push({
+        id: "cast-stop",
+        label: "结束手机投屏",
+        sub: "关闭当前投屏画面并返回主机桌面",
+        danger: true,
+        onConfirm: () => {
+          setDrawerOpenLocal(false);
+          void window.ember.castControl("stop");
+        }
+      });
+    }
 
     if (hasGame) {
       items.push({
@@ -315,7 +359,7 @@ export function App() {
       });
     }
     return items;
-  }, [snap.activeSession, snap.audio, closeDrawer]);
+  }, [snap.cast.active, snap.cast.title, snap.activeSession, snap.audio, closeDrawer]);
 
   const handleNavRef = useRef<(nav: NavAction) => void>(() => {});
   handleNavRef.current = (nav: NavAction) => {
@@ -609,6 +653,26 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-4">
+          {/* Live DLNA / Tencent Cast Status Pill */}
+          {snap.cast.active ? (
+            <button
+              onClick={() => void window.ember.castControl("focus")}
+              className="flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-sky-500/25 border border-sky-400/50 text-sky-100 text-base font-bold animate-pulse hover:bg-sky-500/35 transition"
+            >
+              <Cast className="w-5 h-5 text-sky-300" />
+              <span className="max-w-[210px] truncate">正在投屏：《{snap.cast.title}》</span>
+            </button>
+          ) : snap.cast.online ? (
+            <button
+              onClick={() => setSubView("cast")}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-zinc-900/80 border border-white/10 text-sm font-semibold text-sky-200 hover:border-sky-400/45 transition"
+              title={`同一 Wi-Fi 下打开腾讯视频点击 TV 投屏，选择「${snap.cast.deviceName}」`}
+            >
+              <Cast className="w-4 h-4 text-sky-400" />
+              <span>{snap.cast.deviceName}</span>
+            </button>
+          ) : null}
+
           {/* Background Qishui Music Mini-Pill */}
           {musicState.song && (
             <button
@@ -891,6 +955,14 @@ export function App() {
       {subView === "tencent" && (
         <TencentView
           isActive={subView === "tencent" && !isDrawerOpen && !isLaunching}
+          onBack={() => setSubView("none")}
+        />
+      )}
+
+      {subView === "cast" && (
+        <CastView
+          isActive={subView === "cast" && !isDrawerOpen && !isLaunching}
+          cast={snap.cast}
           onBack={() => setSubView("none")}
         />
       )}
