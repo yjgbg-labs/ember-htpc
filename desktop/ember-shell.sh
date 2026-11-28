@@ -10,12 +10,11 @@ elif [ -f "$HOME/.config/htpc-next/desktop.env" ]; then
   set +a
 fi
 
-export ELECTRON_OZONE_PLATFORM_HINT=wayland
+export ELECTRON_OZONE_PLATFORM_HINT=x11
 exec "$EMBER_APP_ROOT/node_modules/electron/dist/electron" \
   --no-sandbox \
-  --ozone-platform=wayland \
+  --ozone-platform=x11 \
   --class=ember-shell \
-  --enable-features=UseOzonePlatform,WaylandWindowDecorations \
   --autoplay-policy=no-user-gesture-required \
   --disable-background-timer-throttling \
   --disable-renderer-backgrounding \

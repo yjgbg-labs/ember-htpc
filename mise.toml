@@ -74,7 +74,9 @@ systemd-analyze --user verify "$SYSTEMD_UNIT_DIR/ember-shell.service" || true
 # Apply Sway window placement rules dynamically onto the live Sway session if active
 if [ -S "$EMBER_SWAYSOCK" ]; then
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="^ember-shell$" title="^Ember Console$"] workspace home' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [class="(?i)^ember-shell$" title="^Ember Console$"] workspace home' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="^ember-shell$" title="^Ember Console$"] move container to workspace home, fullscreen enable' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [class="(?i)^ember-shell$" title="^Ember Console$"] move container to workspace home, fullscreen enable' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [title="^EmberPlayer:"] move container to workspace game, fullscreen enable, focus' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi|wiliwili|cn\.xfangfang\.wiliwili)$"] workspace game' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi|wiliwili|cn\.xfangfang\.wiliwili)$"] move container to workspace game, fullscreen enable' >/dev/null || true
