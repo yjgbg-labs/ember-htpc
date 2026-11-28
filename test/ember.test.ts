@@ -28,7 +28,7 @@ import {
   parseVdf
 } from "../src/main/steam";
 import { parseLrcLyrics } from "../src/main/media-hub";
-import { encodeIpcPacket, IpcFrameDecoder } from "../src/main/sway";
+import { encodeIpcPacket, IpcFrameDecoder, SwayClient } from "../src/main/sway";
 
 function makeEvdevFrame(type: number, code: number, value: number): Buffer {
   const buf = Buffer.alloc(24);
@@ -230,5 +230,40 @@ describe("Sway i3-ipc framing and Linux process tree SIGSTOP/SIGCONT/SIGKILL", (
       { timeSec: 16.18, text: "再也回不到从前" },
       { timeSec: 62.5, text: "多希望你在身边" }
     ]);
+  });
+
+  test("SwayClient.request destroys per-request Unix sockets cleanly without leaking open connections", async () => {
+    const { createServer } = require("node:net") as typeof import("node:net");
+    const { rmSync } = require("node:fs") as typeof import("node:fs");
+    const sockPath = `/tmp/ember-sway-leak-test-${process.pid}.sock`;
+    rmSync(sockPath, { force: true });
+
+    let activeConnections = 0;
+    const server = createServer((conn) => {
+      activeConnections++;
+      conn.on("close", () => {
+        activeConnections--;
+      });
+      conn.on("data", (chunk) => {
+        const buf = Buffer.from(chunk);
+        if (buf.length >= 14 && buf.subarray(0, 6).toString("utf8") === "i3-ipc") {
+          const type = buf.readUInt32LE(10);
+          conn.write(encodeIpcPacket(type, JSON.stringify([{ name: "game", focused: true }])));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const client = new SwayClient(() => sockPath);
+
+    for (let i = 0; i < 25; i++) {
+      const ws = await client.getActiveWorkspace();
+      expect(ws).toBe("game");
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    expect(activeConnections).toBe(0);
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(sockPath, { force: true });
   });
 });

@@ -57,6 +57,10 @@ export class ConsoleSupervisor {
   private cefOwnedCache: CefOwnedAppEntry[] = [];
   private steamSyncTimer: ReturnType<typeof setInterval> | null = null;
   private launchWatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconciling = false;
+  private reconcilePending = false;
+  private lastWokeFromSleepAt = 0;
   private stateListeners = new Set<(state: ConsoleStateSnapshot) => void>();
   private navListeners = new Set<(nav: NavAction) => void>();
 
@@ -89,8 +93,13 @@ export class ConsoleSupervisor {
 
   async start(): Promise<void> {
     this.gamepad.start();
-    this.sway.subscribeEvents(() => {
-      void this.reconcileSwayWindows();
+    this.sway.subscribeEvents((eventCode, payload) => {
+      // Sway window event code is 3. Ignore pure title updates (e.g. Cemu FPS counter) once launched
+      // so we don't poll GET_TREE continuously every frame/second.
+      if (eventCode === 3 && payload?.change === "title" && this.activeSession?.status !== "launching") {
+        return;
+      }
+      this.scheduleReconcile(120);
     });
     await Promise.allSettled([
       this.audio.refresh(),
@@ -111,11 +120,43 @@ export class ConsoleSupervisor {
 
   stop(): void {
     if (this.launchWatchTimer) clearTimeout(this.launchWatchTimer);
+    if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
     if (this.steamSyncTimer) clearInterval(this.steamSyncTimer);
     this.gamepad.stop();
     this.sway.stop();
     this.audio.stop();
     this.media.stop();
+  }
+
+  private scheduleReconcile(delayMs = 120, checkLaunchTimeout = false): void {
+    if (checkLaunchTimeout) {
+      void this.runReconcileSerialized(true);
+      return;
+    }
+    if (this.reconcileTimer) return;
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      void this.runReconcileSerialized(false);
+    }, delayMs);
+  }
+
+  private async runReconcileSerialized(checkLaunchTimeout: boolean): Promise<void> {
+    if (this.reconciling) {
+      this.reconcilePending = true;
+      return;
+    }
+    this.reconciling = true;
+    try {
+      await this.reconcileSwayWindows(checkLaunchTimeout);
+    } catch {
+      // ignore transient Sway socket errors
+    } finally {
+      this.reconciling = false;
+      if (this.reconcilePending) {
+        this.reconcilePending = false;
+        this.scheduleReconcile(120);
+      }
+    }
   }
 
   private async adoptExistingGameWindowIfPresent(): Promise<void> {
@@ -410,9 +451,40 @@ export class ConsoleSupervisor {
       }
     });
 
-    setTimeout(() => {
-      void this.reconcileSwayWindows();
-    }, 600);
+    this.scheduleReconcile(600);
+  }
+
+  private async findAlreadyRunningInstance(
+    game: GameItem
+  ): Promise<{ rootPid?: number; windowConId?: number } | null> {
+    const envPids = findPidsByGameEnv(game.id, game.steamAppId).filter((p) => isAnyPidAlive([p]));
+    let windows: SwayWindowNode[] = [];
+    try {
+      windows = await this.sway.getWindows();
+    } catch {
+      windows = [];
+    }
+
+    const fakeSession: ActiveSession = {
+      gameId: game.id,
+      title: game.title,
+      subtitle: game.subtitle,
+      category: game.category,
+      startedAt: Date.now(),
+      status: "running"
+    };
+    const pidSet = new Set(envPids);
+    const matchedWin = windows.find(
+      (w) => w.workspace !== "__background" && this.matchesActiveGameWindow(w, fakeSession, pidSet)
+    );
+
+    if (matchedWin || envPids.length > 0) {
+      return {
+        rootPid: matchedWin?.pid ?? envPids[0],
+        windowConId: matchedWin?.conId
+      };
+    }
+    return null;
   }
 
   async launchGame(gameId: string): Promise<void> {
@@ -429,6 +501,28 @@ export class ConsoleSupervisor {
 
     if (game.source === "steam" && !game.installed && game.steamAppId) {
       await this.downloadSteamGame(game.steamAppId);
+      return;
+    }
+
+    // Prevent duplicate game instances if an untracked process/window for this game already exists!
+    const existing = await this.findAlreadyRunningInstance(game);
+    if (existing) {
+      console.log(`[ember] adopting already-running instance for ${game.id} (pid=${existing.rootPid}) instead of spawning duplicate`);
+      this.store.touchLastPlayed(game.id);
+      this.activeSession = {
+        gameId: game.id,
+        title: game.title,
+        subtitle: game.subtitle,
+        category: game.category,
+        coverUrl: game.coverUrl,
+        heroUrl: game.heroUrl,
+        startedAt: Date.now(),
+        rootPid: existing.rootPid,
+        windowConId: existing.windowConId,
+        status: "suspended",
+        backdropUrl: game.heroUrl ?? game.coverUrl
+      };
+      await this.resumeGame();
       return;
     }
 
@@ -502,12 +596,10 @@ export class ConsoleSupervisor {
 
     if (this.launchWatchTimer) clearTimeout(this.launchWatchTimer);
     this.launchWatchTimer = setTimeout(() => {
-      void this.reconcileSwayWindows(true);
+      this.scheduleReconcile(0, true);
     }, 45_000);
 
-    setTimeout(() => {
-      void this.reconcileSwayWindows();
-    }, 800);
+    this.scheduleReconcile(800);
   }
 
   private matchesActiveGameWindow(win: SwayWindowNode, session: ActiveSession, descendantPids: Set<number>): boolean {
@@ -547,7 +639,12 @@ export class ConsoleSupervisor {
 
   private async reconcileSwayWindows(checkLaunchTimeout = false): Promise<void> {
     if (!this.activeSession) return;
-    const windows = await this.sway.getWindows();
+    let windows: SwayWindowNode[];
+    try {
+      windows = await this.sway.getWindows();
+    } catch {
+      return;
+    }
     const session = this.activeSession;
     if (!session) return;
 
@@ -563,7 +660,9 @@ export class ConsoleSupervisor {
       if (gameWin.pid && !session.rootPid && session.gameId !== "media:tencent") {
         session.rootPid = gameWin.pid;
       }
-      if (gameWin.workspace !== "game" || !gameWin.fullscreen) {
+      // Only move to workspace game if mapped onto another workspace (e.g. home).
+      // Do NOT re-force fullscreen on every event (avoids fighting Cemu fullscreen.ts or multi-window ping-pong).
+      if (gameWin.workspace !== "game") {
         await this.sway.moveWindowToGameFullscreen(gameWin.conId);
       }
       if (session.status === "launching") {
@@ -577,6 +676,12 @@ export class ConsoleSupervisor {
     }
 
     if (session.status === "running" || session.status === "quitting") {
+      if (session.gameId !== "media:tencent" && isAnyPidAlive(descendantPids)) {
+        // Transient Sway output HPD transition (e.g. TV waking HDMI-A-1) while game process is still alive:
+        // keep session tracked and re-verify shortly instead of orphaning the live game!
+        this.scheduleReconcile(1500);
+        return;
+      }
       await this.onGameExitedCleanly();
     } else if (checkLaunchTimeout && session.status === "launching") {
       if (session.gameId === "media:tencent" && !this.media.hasTencentWindow) {
@@ -653,6 +758,11 @@ export class ConsoleSupervisor {
       await this.sway.activateWorkspace("home");
       this.emitState();
     } else if (this.phase === "quick-menu") {
+      // If the user just woke the console from sleep via a Guide button press, ignore the trailing
+      // keyup toggle-quick-menu so the Quick Menu stays open instead of auto-resuming onto a dark TV.
+      if (Date.now() - this.lastWokeFromSleepAt < 1200) {
+        return;
+      }
       await this.resumeGame();
     } else if (this.phase === "home") {
       this.phase = "quick-menu";
@@ -777,6 +887,7 @@ export class ConsoleSupervisor {
     console.log(`[ember] wakeTv triggered (reason=${reason}, phase=${this.phase})`);
     const wasSleeping = this.phase === "sleeping";
     if (wasSleeping) {
+      this.lastWokeFromSleepAt = Date.now();
       this.phase = this.activeSession ? "quick-menu" : "home";
       this.emitState();
       void this.sway.activateWorkspace("home");

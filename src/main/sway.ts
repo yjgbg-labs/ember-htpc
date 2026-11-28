@@ -133,9 +133,12 @@ export class SwayClient {
     }
 
     return new Promise<T>((resolve, reject) => {
-      const sock = createConnection(sockPath);
       const decoder = new IpcFrameDecoder();
       let settled = false;
+
+      const sock = createConnection(sockPath, () => {
+        sock.write(encodeIpcPacket(type, payload));
+      });
 
       const timer = setTimeout(() => {
         if (!settled) {
@@ -145,15 +148,12 @@ export class SwayClient {
         }
       }, 4000);
 
-      sock.on("connect", () => {
-        sock.write(encodeIpcPacket(type, payload));
-      });
       sock.on("data", (chunk: Buffer) => {
         decoder.feed(chunk, (_respType, json) => {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            sock.end();
+            sock.destroy();
             resolve(json as T);
           }
         });
@@ -162,6 +162,7 @@ export class SwayClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          sock.destroy();
           reject(err);
         }
       });
@@ -206,7 +207,7 @@ export class SwayClient {
     await this.command(`[con_id=${conId}] move container to workspace game, fullscreen enable, focus`).catch(() => {});
   }
 
-  subscribeEvents(onChange: () => void): void {
+  subscribeEvents(onChange: (eventCode: number, payload: any) => void): void {
     this.stopped = false;
     const connectLoop = () => {
       if (this.stopped) return;
@@ -216,18 +217,16 @@ export class SwayClient {
         return;
       }
 
-      const sock = createConnection(sockPath);
-      this.eventSocket = sock;
       const decoder = new IpcFrameDecoder();
-
-      sock.on("connect", () => {
+      const sock = createConnection(sockPath, () => {
         sock.write(encodeIpcPacket(SWAY_SUBSCRIBE, JSON.stringify(["window", "workspace"])));
       });
+      this.eventSocket = sock;
       sock.on("data", (chunk: Buffer) => {
-        decoder.feed(chunk, (pktType) => {
+        decoder.feed(chunk, (pktType, payload) => {
           // Event notifications have bit 31 set (0x80000000 | event_code)
           if ((pktType & 0x80000000) !== 0) {
-            onChange();
+            onChange(pktType & 0x7fffffff, payload);
           }
         });
       });
