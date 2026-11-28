@@ -26,7 +26,6 @@ const appRoot = process.env.EMBER_APP_ROOT || app.getAppPath();
 let mainWindow: BrowserWindow | null = null;
 let supervisor: ConsoleSupervisor | null = null;
 
-// Ensure single instance
 if (!app.requestSingleInstanceLock()) {
   app.quit();
   process.exit(0);
@@ -64,6 +63,37 @@ function registerIpc(sup: ConsoleSupervisor): void {
   );
   ipcMain.handle("ember:toggleMute", () => sup.toggleMute());
   ipcMain.handle("ember:openSteamClient", () => sup.openSteamClient());
+
+  ipcMain.handle("ember:downloadSteamGame", (_e, appId: string) => sup.downloadSteamGame(appId));
+  ipcMain.handle("ember:pauseSteamDownload", (_e, appId: string) => sup.pauseSteamDownload(appId));
+  ipcMain.handle("ember:resumeSteamDownload", (_e, appId: string) => sup.resumeSteamDownload(appId));
+
+  ipcMain.handle("ember:mediaGetAuth", (_e, provider: "qishui" | "tencent", refresh?: boolean) =>
+    sup.media.getAuth(provider, refresh)
+  );
+  ipcMain.handle("ember:mediaStartQrLogin", (_e, provider: "qishui" | "tencent") =>
+    sup.media.startQrLogin(provider)
+  );
+  ipcMain.handle("ember:mediaPollQrLogin", (_e, provider: "qishui" | "tencent", token: string) =>
+    sup.media.pollQrLogin(provider, token)
+  );
+  ipcMain.handle("ember:mediaLogout", (_e, provider: "qishui" | "tencent") => sup.media.logout(provider));
+  ipcMain.handle(
+    "ember:mediaBrowse",
+    (_e, provider: "qishui" | "tencent", query?: string, page?: number, category?: string) =>
+      sup.media.browse(provider, query, page, category)
+  );
+  ipcMain.handle("ember:mediaFolders", (_e, provider: "qishui") => sup.media.folders(provider));
+  ipcMain.handle("ember:mediaFolderDetail", (_e, provider: "qishui", folderId: string, page?: number) =>
+    sup.media.folderDetail(provider, folderId, page)
+  );
+  ipcMain.handle("ember:mediaDetail", (_e, provider: "qishui" | "tencent", id: string) =>
+    sup.media.detail(provider, id)
+  );
+  ipcMain.handle("ember:mediaPlaySong", (_e, id: string) => sup.media.playSong(id));
+  ipcMain.handle("ember:mediaLaunchTencentVideo", (_e, cid: string, vid?: string, title?: string) =>
+    sup.launchTencentEpisode(cid, vid, title)
+  );
 
   sup.onStateChange((state) => {
     if (mainWindow && !mainWindow.isDestroyed()) {

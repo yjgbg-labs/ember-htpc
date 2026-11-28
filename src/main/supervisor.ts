@@ -3,17 +3,19 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type {
-  ActiveSession,
-  ConsolePhase,
-  ConsoleStateSnapshot,
-  CustomGameSpec,
-  GameItem,
-  GamescopeProfile,
-  NavAction
+import {
+  DEFAULT_GAMESCOPE_PROFILE,
+  type ActiveSession,
+  type ConsolePhase,
+  type ConsoleStateSnapshot,
+  type CustomGameSpec,
+  type GameItem,
+  type GamescopeProfile,
+  type NavAction
 } from "../shared/ipc";
 import { AudioBusCtl, HTPC_VIRTUAL_SINK } from "./audio";
 import { GamepadEngine, resolveDefaultRumbleBinary, type GamepadSignal } from "./gamepad";
+import { MediaHub } from "./media-hub";
 import {
   collectProcessTreePids,
   findPidsByGameEnv,
@@ -24,8 +26,15 @@ import {
 import {
   buildGamescopeArgs,
   composeSteamLaunchOptions,
+  controlSteamDownloadViaCef,
+  isSteamRuntimeTool,
   launchSteamGameViaCef,
-  scanInstalledSteamGames
+  querySteamOwnedLibraryViaCef,
+  resolveSteamArtwork,
+  resolveSteamRoot,
+  scanInstalledSteamGames,
+  startSteamGameDownloadViaCef,
+  type CefOwnedAppEntry
 } from "./steam";
 import { ConfigStore } from "./store";
 import { SwayClient, type SwayWindowNode } from "./sway";
@@ -34,6 +43,7 @@ import { TvPowerCtl } from "./tv-power";
 const execFileAsync = promisify(execFile);
 
 export class ConsoleSupervisor {
+  readonly media: MediaHub;
   private readonly store: ConfigStore;
   private readonly sway: SwayClient;
   private readonly audio: AudioBusCtl;
@@ -44,19 +54,26 @@ export class ConsoleSupervisor {
   private activeSession: ActiveSession | null = null;
   private latestCaptureBuffer: Buffer | null = null;
   private notice: string | undefined;
+  private cefOwnedCache: CefOwnedAppEntry[] = [];
+  private steamSyncTimer: ReturnType<typeof setInterval> | null = null;
   private launchWatchTimer: ReturnType<typeof setTimeout> | null = null;
   private stateListeners = new Set<(state: ConsoleStateSnapshot) => void>();
   private navListeners = new Set<(nav: NavAction) => void>();
 
   constructor(private readonly appRoot: string) {
     this.store = new ConfigStore(undefined, appRoot);
+    this.media = new MediaHub();
     this.sway = new SwayClient(() => process.env.SWAYSOCK || "/run/user/1000/htpc-sway.sock");
     this.audio = new AudioBusCtl();
     this.tv = new TvPowerCtl();
 
     this.gamepad = new GamepadEngine(
       {
-        isUiActive: () => this.phase === "home" || this.phase === "quick-menu",
+        // Also emit nav signals when Tencent web player is active so D-pad/A controls video playback!
+        isUiActive: () =>
+          this.phase === "home" ||
+          this.phase === "quick-menu" ||
+          (this.phase === "in-game" && this.activeSession?.gameId === "media:tencent"),
         onSignal: (sig) => {
           void this.handleGamepadSignal(sig);
         }
@@ -75,15 +92,85 @@ export class ConsoleSupervisor {
     this.sway.subscribeEvents(() => {
       void this.reconcileSwayWindows();
     });
-    await Promise.allSettled([this.audio.refresh(), this.tv.queryStatus()]);
+    await Promise.allSettled([
+      this.audio.refresh(),
+      this.tv.queryStatus(),
+      this.syncSteamOwnedLibrary()
+    ]);
+
+    // Adopt any game already running on Sway `workspace game` (zero-interruption hot upgrades!)
+    await this.adoptExistingGameWindowIfPresent();
+
+    // Poll Steam CEF every 2.5s when downloads are active, or every 15s when idle
+    this.steamSyncTimer = setInterval(() => {
+      void this.syncSteamOwnedLibrary();
+    }, 3000);
+
     this.emitState();
   }
 
   stop(): void {
     if (this.launchWatchTimer) clearTimeout(this.launchWatchTimer);
+    if (this.steamSyncTimer) clearInterval(this.steamSyncTimer);
     this.gamepad.stop();
     this.sway.stop();
     this.audio.stop();
+    this.media.stop();
+  }
+
+  private async adoptExistingGameWindowIfPresent(): Promise<void> {
+    if (this.activeSession) return;
+    try {
+      const [windows, activeWs] = await Promise.all([
+        this.sway.getWindows(),
+        this.sway.getActiveWorkspace()
+      ]);
+      const gameWin = windows.find((w) => w.workspace === "game");
+      if (!gameWin) return;
+
+      const allItems = this.listGames();
+      const matched = allItems.find((g) => {
+        if (gameWin.emberGameId && gameWin.emberGameId === g.id) return true;
+        if (g.source === "steam" && g.steamAppId && gameWin.steamAppId === g.steamAppId) return true;
+        const matchers = g.customSpec?.windowMatch ?? [];
+        const candidates = [gameWin.appId?.toLowerCase(), gameWin.windowClass?.toLowerCase()].filter(
+          Boolean
+        ) as string[];
+        return matchers.some((m) => candidates.some((c) => c.includes(m.toLowerCase())));
+      });
+
+      if (matched) {
+        console.log(`[ember] adopted running game window on workspace game: ${matched.title} (pid=${gameWin.pid})`);
+        this.activeSession = {
+          gameId: matched.id,
+          title: matched.title,
+          subtitle: matched.subtitle,
+          category: matched.category,
+          coverUrl: matched.coverUrl,
+          heroUrl: matched.heroUrl,
+          startedAt: Date.now(),
+          rootPid: gameWin.pid,
+          windowConId: gameWin.conId,
+          status: activeWs === "game" ? "running" : "suspended",
+          backdropUrl: matched.heroUrl ?? matched.coverUrl
+        };
+        this.phase = activeWs === "game" ? "in-game" : "home";
+      }
+    } catch {
+      // ignore adoption check errors
+    }
+  }
+
+  private async syncSteamOwnedLibrary(): Promise<void> {
+    const owned = await querySteamOwnedLibraryViaCef();
+    if (!owned) return;
+    const filtered = owned.filter((a) => !isSteamRuntimeTool(a.appId, a.title));
+    const prevJson = JSON.stringify(this.cefOwnedCache);
+    const nextJson = JSON.stringify(filtered);
+    if (prevJson !== nextJson) {
+      this.cefOwnedCache = filtered;
+      this.emitState();
+    }
   }
 
   onStateChange(cb: (state: ConsoleStateSnapshot) => void): () => void {
@@ -96,42 +183,133 @@ export class ConsoleSupervisor {
     return () => this.navListeners.delete(cb);
   }
 
+  private builtInMediaItems(): GameItem[] {
+    const assetsDir = join(this.appRoot, "assets");
+    const toAsset = (file: string) => {
+      const full = join(assetsDir, file);
+      return existsSync(full) ? `ember-asset://local?path=${encodeURIComponent(full)}` : undefined;
+    };
+    const qishuiArt = toAsset("qishui.svg");
+    const tencentArt = toAsset("tencent.svg");
+
+    return [
+      {
+        id: "media:qishui",
+        source: "media",
+        category: "media",
+        mediaKind: "qishui",
+        title: "汽水音乐",
+        subtitle: "每日推荐 · 动态歌词 · 扫码同步喜欢",
+        coverUrl: qishuiArt,
+        heroUrl: qishuiArt,
+        lastPlayedAt: this.store.getLastPlayed("media:qishui"),
+        installed: true,
+        profile: { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false }
+      },
+      {
+        id: "media:tencent",
+        source: "media",
+        category: "media",
+        mediaKind: "tencent",
+        title: "腾讯视频",
+        subtitle: "热播剧集 · 电影综艺 · 大屏选集连播",
+        coverUrl: tencentArt,
+        heroUrl: tencentArt,
+        lastPlayedAt: this.store.getLastPlayed("media:tencent"),
+        installed: true,
+        profile: { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false }
+      }
+    ];
+  }
+
   listGames(): GameItem[] {
-    const steamGames = scanInstalledSteamGames().map<GameItem>((sg) => {
+    const steamRoot = resolveSteamRoot();
+    const diskMap = new Map(scanInstalledSteamGames(steamRoot ?? undefined).map((g) => [g.appId, g]));
+    const mergedSteam = new Map<string, GameItem>();
+
+    for (const sg of diskMap.values()) {
       const id = `steam:${sg.appId}`;
       const localTouch = this.store.getLastPlayed(id);
-      return {
+      mergedSteam.set(sg.appId, {
         id,
         source: "steam",
+        category: "game",
         steamAppId: sg.appId,
         title: sg.title,
-        subtitle: "Steam 游戏",
+        subtitle: sg.installed ? "Steam · 已安装" : "Steam · 待下载",
         coverUrl: sg.coverUrl,
         heroUrl: sg.heroUrl,
         lastPlayedAt: Math.max(sg.lastPlayedAt, localTouch),
         sizeBytes: sg.sizeBytes,
+        installed: sg.installed,
         profile: this.store.getProfile(id)
-      };
-    });
+      });
+    }
+
+    for (const cef of this.cefOwnedCache) {
+      const existing = mergedSteam.get(cef.appId);
+      const id = `steam:${cef.appId}`;
+      const localTouch = this.store.getLastPlayed(id);
+      const art = existing
+        ? { coverUrl: existing.coverUrl, heroUrl: existing.heroUrl }
+        : resolveSteamArtwork(steamRoot, cef.appId);
+      const isInstalled = Boolean(existing?.installed || cef.installed);
+
+      let subtitle = isInstalled ? "Steam · 已安装" : "Steam · 未安装 (可一键下载)";
+      if (cef.download) {
+        if (cef.download.state === "downloading") {
+          subtitle = `正在下载 ${cef.download.percent.toFixed(0)}%`;
+        } else if (cef.download.state === "paused") {
+          subtitle = `下载已暂停 (${cef.download.percent.toFixed(0)}%)`;
+        } else {
+          subtitle = "已在下载队列中";
+        }
+      }
+
+      mergedSteam.set(cef.appId, {
+        id,
+        source: "steam",
+        category: "game",
+        steamAppId: cef.appId,
+        title: existing?.title || cef.title,
+        subtitle,
+        coverUrl: art.coverUrl,
+        heroUrl: art.heroUrl,
+        lastPlayedAt: Math.max(existing?.lastPlayedAt ?? 0, cef.lastPlayedAt, localTouch),
+        sizeBytes: existing?.sizeBytes ?? cef.sizeBytes,
+        installed: isInstalled,
+        download: cef.download,
+        profile: this.store.getProfile(id)
+      });
+    }
 
     const customGames = this.store.getCustomGames().map<GameItem>((cg) => {
       const id = `custom:${cg.id}`;
+      const isWili = cg.id === "wiliwili";
       return {
         id,
         source: "custom",
+        category: cg.category ?? (isWili ? "media" : "game"),
+        mediaKind: isWili ? "wiliwili" : undefined,
         title: cg.title,
         subtitle: cg.subtitle || "本地独立程序",
         coverUrl: cg.coverUrl,
         heroUrl: cg.heroUrl,
         lastPlayedAt: this.store.getLastPlayed(id),
+        installed: true,
         profile: this.store.getProfile(id),
         customSpec: cg
       };
     });
 
-    return [...customGames, ...steamGames].sort(
-      (a, b) => b.lastPlayedAt - a.lastPlayedAt || a.title.localeCompare(b.title, "zh-CN")
-    );
+    const all = [...this.builtInMediaItems(), ...customGames, ...mergedSteam.values()];
+    return all.sort((a, b) => {
+      // Keep actively downloading or installed items surfaced naturally ahead of never-installed items unless recently touched
+      const aRank = a.download ? 2 : a.installed ? 1 : 0;
+      const bRank = b.download ? 2 : b.installed ? 1 : 0;
+      if (aRank !== bRank) return bRank - aRank;
+      return b.lastPlayedAt - a.lastPlayedAt || a.title.localeCompare(b.title, "zh-CN");
+    });
   }
 
   getSnapshot(): ConsoleStateSnapshot {
@@ -182,6 +360,59 @@ export class ConsoleSupervisor {
     this.emitState();
   }
 
+  async downloadSteamGame(appId: string): Promise<{ ok: boolean; message?: string }> {
+    console.log(`[ember] downloadSteamGame requested: appId=${appId}`);
+    const res = await startSteamGameDownloadViaCef(appId);
+    this.notice = res.message;
+    await this.syncSteamOwnedLibrary();
+    this.emitState();
+    return res;
+  }
+
+  async pauseSteamDownload(appId: string): Promise<void> {
+    await controlSteamDownloadViaCef(appId, "pause");
+    await this.syncSteamOwnedLibrary();
+    this.emitState();
+  }
+
+  async resumeSteamDownload(appId: string): Promise<void> {
+    await controlSteamDownloadViaCef(appId, "resume");
+    await this.syncSteamOwnedLibrary();
+    this.emitState();
+  }
+
+  async launchTencentEpisode(cid: string, vid?: string, title = "腾讯视频"): Promise<void> {
+    if (this.activeSession && this.activeSession.gameId !== "media:tencent") {
+      throw new Error(`请先退出正在运行的《${this.activeSession.title}》`);
+    }
+    await this.audio.ensureVirtualBus();
+    this.store.touchLastPlayed("media:tencent");
+    const tencentItem = this.builtInMediaItems().find((x) => x.id === "media:tencent");
+    this.activeSession = {
+      gameId: "media:tencent",
+      title,
+      subtitle: "腾讯视频 · 大屏影院模式",
+      category: "media",
+      coverUrl: tencentItem?.coverUrl,
+      heroUrl: tencentItem?.heroUrl,
+      startedAt: Date.now(),
+      status: "launching",
+      statusDetail: "正在载入高清播放器与选集片源…",
+      backdropUrl: tencentItem?.heroUrl
+    };
+    this.emitState();
+
+    await this.media.launchTencentPlayer(cid, vid, title, () => {
+      if (this.activeSession?.gameId === "media:tencent") {
+        void this.onGameExitedCleanly();
+      }
+    });
+
+    setTimeout(() => {
+      void this.reconcileSwayWindows();
+    }, 600);
+  }
+
   async launchGame(gameId: string): Promise<void> {
     if (this.activeSession && this.activeSession.gameId === gameId) {
       await this.resumeGame();
@@ -192,7 +423,12 @@ export class ConsoleSupervisor {
     }
 
     const game = this.listGames().find((g) => g.id === gameId);
-    if (!game) throw new Error(`未找到游戏: ${gameId}`);
+    if (!game) throw new Error(`未找到条目: ${gameId}`);
+
+    if (game.source === "steam" && !game.installed && game.steamAppId) {
+      await this.downloadSteamGame(game.steamAppId);
+      return;
+    }
 
     this.notice = undefined;
     this.store.touchLastPlayed(game.id);
@@ -200,10 +436,15 @@ export class ConsoleSupervisor {
       gameId: game.id,
       title: game.title,
       subtitle: game.subtitle,
+      category: game.category,
       coverUrl: game.coverUrl,
       heroUrl: game.heroUrl,
       startedAt: Date.now(),
       status: "launching",
+      statusDetail:
+        game.category === "media"
+          ? "正在启动大屏客户端并连接专用音频总线…"
+          : "正在初始化图形渲染管线与无线手柄映射，窗口就绪后将自动全屏切入…",
       backdropUrl: game.heroUrl ?? game.coverUrl
     };
     this.emitState();
@@ -240,12 +481,14 @@ export class ConsoleSupervisor {
         }
       });
     } else if (game.source === "steam" && game.steamAppId) {
+      await this.audio.ensureVirtualBus();
       const launchOpts = composeSteamLaunchOptions(wrapper, gsArgs, game.profile.enabled);
       const viaCef = await launchSteamGameViaCef(game.steamAppId, launchOpts);
       if (!viaCef) {
         const child = spawn("/usr/games/steam", ["-applaunch", game.steamAppId], {
           env: {
             ...process.env,
+            PULSE_SINK: HTPC_VIRTUAL_SINK,
             EMBER_GAME_ID: game.id
           },
           detached: true,
@@ -255,7 +498,6 @@ export class ConsoleSupervisor {
       }
     }
 
-    // Timeout guard if window never maps within 45s
     if (this.launchWatchTimer) clearTimeout(this.launchWatchTimer);
     this.launchWatchTimer = setTimeout(() => {
       void this.reconcileSwayWindows(true);
@@ -267,6 +509,9 @@ export class ConsoleSupervisor {
   }
 
   private matchesActiveGameWindow(win: SwayWindowNode, session: ActiveSession): boolean {
+    if (session.gameId === "media:tencent") {
+      return win.name.startsWith("EmberPlayer:");
+    }
     if (win.workspace !== "game") return false;
     if (win.emberGameId && win.emberGameId === session.gameId) return true;
     if (session.gameId.startsWith("steam:")) {
@@ -278,8 +523,10 @@ export class ConsoleSupervisor {
       if (win.windowClass?.toLowerCase() === "gamescope" || win.appId?.toLowerCase() === "gamescope") return true;
       const game = this.listGames().find((g) => g.id === session.gameId);
       const matchers = game?.customSpec?.windowMatch ?? [];
-      const candidates = [win.appId?.toLowerCase(), win.windowClass?.toLowerCase()].filter(Boolean) as string[];
-      if (matchers.some((m) => candidates.includes(m.toLowerCase()))) return true;
+      const candidates = [win.appId?.toLowerCase(), win.windowClass?.toLowerCase(), win.name.toLowerCase()].filter(
+        Boolean
+      ) as string[];
+      if (matchers.some((m) => candidates.some((c) => c.includes(m.toLowerCase())))) return true;
     }
     return false;
   }
@@ -298,11 +545,12 @@ export class ConsoleSupervisor {
         this.launchWatchTimer = null;
       }
       session.windowConId = gameWin.conId;
-      if (gameWin.pid && !session.rootPid) {
+      if (gameWin.pid && !session.rootPid && session.gameId !== "media:tencent") {
         session.rootPid = gameWin.pid;
       }
       if (session.status === "launching") {
         session.status = "running";
+        session.statusDetail = undefined;
         this.phase = "in-game";
         await this.sway.activateWorkspace("game");
         this.emitState();
@@ -310,20 +558,23 @@ export class ConsoleSupervisor {
       return;
     }
 
-    // Window disappeared after running -> game exited!
     if (session.status === "running" || session.status === "quitting") {
       await this.onGameExitedCleanly();
     } else if (checkLaunchTimeout && session.status === "launching") {
+      if (session.gameId === "media:tencent" && !this.media.hasTencentWindow) {
+        await this.onGameExitedCleanly();
+        return;
+      }
       const pids = this.collectActiveGamePids();
       if (!isAnyPidAlive(pids)) {
-        this.notice = `《${session.title}》未检测到游戏窗口，已返回桌面`;
+        this.notice = `《${session.title}》未检测到窗口，已返回主机桌面`;
         await this.onGameExitedCleanly();
       }
     }
   }
 
   private collectActiveGamePids(): number[] {
-    if (!this.activeSession) return [];
+    if (!this.activeSession || this.activeSession.gameId === "media:tencent") return [];
     const set = new Set<number>();
     if (this.activeSession.rootPid) {
       for (const p of collectProcessTreePids(this.activeSession.rootPid)) set.add(p);
@@ -349,7 +600,7 @@ export class ConsoleSupervisor {
         return `ember-asset://capture/latest?ts=${Date.now()}`;
       }
     } catch {
-      // grim is optional; fall back to game hero/cover artwork seamlessly
+      // fall back to artwork
     }
     return this.activeSession?.heroUrl ?? this.activeSession?.coverUrl;
   }
@@ -357,7 +608,6 @@ export class ConsoleSupervisor {
   async openQuickMenu(): Promise<void> {
     console.log(`[ember] openQuickMenu (phase=${this.phase}, active=${this.activeSession?.gameId ?? "none"})`);
     if (!this.activeSession) {
-      // Even without a game running, pressing Guide opens the system quick drawer!
       this.phase = this.phase === "quick-menu" ? "home" : "quick-menu";
       this.gamepad.rumble("tap");
       await this.sway.activateWorkspace("home");
@@ -367,14 +617,17 @@ export class ConsoleSupervisor {
 
     if (this.phase === "in-game") {
       const backdrop = await this.captureBackdropIfPossible();
-      const game = this.listGames().find((g) => g.id === this.activeSession!.gameId);
-      const shouldFreeze = (game?.profile.suspendPolicy ?? "freeze") === "freeze";
-
-      await this.audio.setGameTreeMuted(this.activeSession.rootPid, true);
-      if (shouldFreeze) {
-        const pids = this.collectActiveGamePids();
-        signalProcessSet(pids, "SIGSTOP");
+      if (this.activeSession.gameId === "media:tencent") {
+        await this.media.setTencentPaused(true);
         this.activeSession.status = "suspended";
+      } else {
+        const game = this.listGames().find((g) => g.id === this.activeSession!.gameId);
+        const shouldFreeze = (game?.profile.suspendPolicy ?? "freeze") === "freeze";
+        await this.audio.setGameTreeMuted(this.activeSession.rootPid, true);
+        if (shouldFreeze) {
+          signalProcessSet(this.collectActiveGamePids(), "SIGSTOP");
+          this.activeSession.status = "suspended";
+        }
       }
       if (backdrop) this.activeSession.backdropUrl = backdrop;
       this.phase = "quick-menu";
@@ -403,9 +656,13 @@ export class ConsoleSupervisor {
       return;
     }
 
-    const pids = this.collectActiveGamePids();
-    signalProcessSet(pids, "SIGCONT");
-    await this.audio.setGameTreeMuted(this.activeSession.rootPid, false);
+    if (this.activeSession.gameId === "media:tencent") {
+      await this.media.setTencentPaused(false);
+    } else {
+      const pids = this.collectActiveGamePids();
+      signalProcessSet(pids, "SIGCONT");
+      await this.audio.setGameTreeMuted(this.activeSession.rootPid, false);
+    }
     this.activeSession.status = "running";
     this.phase = "in-game";
     await this.sway.activateWorkspace("game");
@@ -418,7 +675,12 @@ export class ConsoleSupervisor {
     session.status = "quitting";
     this.emitState();
 
-    // Always SIGCONT first so a frozen process can flush saves on WM_DELETE_WINDOW / SIGTERM!
+    if (session.gameId === "media:tencent") {
+      this.media.closeTencentWindow();
+      await this.onGameExitedCleanly();
+      return;
+    }
+
     const initialPids = this.collectActiveGamePids();
     signalProcessSet(initialPids, "SIGCONT");
     await this.audio.setGameTreeMuted(session.rootPid, false);
@@ -432,7 +694,6 @@ export class ConsoleSupervisor {
       }
     }
 
-    // Stage 2: SIGTERM across the entire descendant tree
     signalProcessSet(this.collectActiveGamePids(), "SIGTERM");
     if (!force) {
       const exitedAfterTerm = await waitUntilExited(() => this.collectActiveGamePids(), 1500);
@@ -442,7 +703,6 @@ export class ConsoleSupervisor {
       }
     }
 
-    // Stage 3: Guaranteed SIGKILL cleanup
     signalProcessSet(this.collectActiveGamePids(), "SIGKILL");
     await new Promise((r) => setTimeout(r, 200));
     await this.onGameExitedCleanly();
@@ -465,27 +725,29 @@ export class ConsoleSupervisor {
 
   async sleepAndPause(reason: "chord" | "dock" | "manual" = "manual"): Promise<void> {
     console.log(`[ember] sleepAndPause triggered (reason=${reason}, phase=${this.phase})`);
-    // 1. Tactile confirmation when controller is still in hand (chord/manual)
     if (reason !== "dock") {
       this.gamepad.rumble("sleep");
     }
     this.gamepad.machine.markJustSlept(Date.now(), 2500);
 
-    // 2. If currently in-game, freeze the game and switch to home (so waking up lands safely on the paused drawer!)
     if (this.activeSession && this.activeSession.status === "running") {
       const backdrop = await this.captureBackdropIfPossible();
-      const game = this.listGames().find((g) => g.id === this.activeSession!.gameId);
-      const shouldFreeze = (game?.profile.suspendPolicy ?? "freeze") === "freeze";
-      await this.audio.setGameTreeMuted(this.activeSession.rootPid, true);
-      if (shouldFreeze) {
-        signalProcessSet(this.collectActiveGamePids(), "SIGSTOP");
+      if (this.activeSession.gameId === "media:tencent") {
+        await this.media.setTencentPaused(true);
         this.activeSession.status = "suspended";
+      } else {
+        const game = this.listGames().find((g) => g.id === this.activeSession!.gameId);
+        const shouldFreeze = (game?.profile.suspendPolicy ?? "freeze") === "freeze";
+        await this.audio.setGameTreeMuted(this.activeSession.rootPid, true);
+        if (shouldFreeze) {
+          signalProcessSet(this.collectActiveGamePids(), "SIGSTOP");
+          this.activeSession.status = "suspended";
+        }
       }
       if (backdrop) this.activeSession.backdropUrl = backdrop;
       await this.sway.activateWorkspace("home");
     }
 
-    // 3. Turn off Xiaomi TV backlight via Groot ADB (keep Sway HDMI signal alive for 0s wake!)
     this.phase = "sleeping";
     this.emitState();
     const tvNext = await this.tv.setScreen("off");
@@ -497,19 +759,16 @@ export class ConsoleSupervisor {
     console.log(`[ember] wakeTv triggered (reason=${reason}, phase=${this.phase})`);
     const wasSleeping = this.phase === "sleeping";
     if (wasSleeping) {
-      // Immediately unlock UI navigation before awaiting network/ADB round-trip
       this.phase = this.activeSession ? "quick-menu" : "home";
       this.emitState();
       void this.sway.activateWorkspace("home");
     }
 
     if (reason === "hotplug" || reason === "manual") {
-      // Delay rumble 450ms on hotplug so 8BitDo 2.4GHz RF handshake finishes before FF_RUMBLE packet is sent
       this.gamepad.rumble("wake", reason === "hotplug" ? 450 : 0);
       const tvNext = await this.tv.setScreen("on", true);
       console.log(`[ember] TV screen -> ${tvNext} (wake reason=${reason})`);
     } else {
-      // Activity wake (button/stick after idle): check live TV state if not already marked sleeping
       const liveTv = wasSleeping ? "OFF" : await this.tv.queryStatus();
       if (wasSleeping || liveTv !== "ON") {
         this.gamepad.rumble("wake");
@@ -538,13 +797,12 @@ export class ConsoleSupervisor {
   }
 
   async openSteamClient(): Promise<void> {
-    // Temporarily bring Steam window to workspace game / foreground so user can download/manage games, or launch Big Picture
     const child = spawn("/usr/games/steam", ["steam://open/bigpicture"], {
       detached: true,
       stdio: "ignore"
     });
     child.unref();
-    this.notice = "正在唤起 Steam 客户端界面（随时按手柄西瓜键可切回 Ember 主机桌面）";
+    this.notice = "正在唤起 Steam 大屏幕界面（随时按手柄西瓜键可切回 Ember 主机桌面）";
     this.emitState();
   }
 
@@ -564,6 +822,14 @@ export class ConsoleSupervisor {
         await this.sleepAndPause(sig.reason);
         break;
       case "nav":
+        if (this.phase === "in-game" && this.activeSession?.gameId === "media:tencent") {
+          if (sig.action === "cancel") {
+            await this.openQuickMenu();
+          } else {
+            await this.media.sendTencentNav(sig.action);
+          }
+          return;
+        }
         for (const listener of this.navListeners) {
           listener(sig.action);
         }

@@ -10,7 +10,7 @@ import {
 export interface PersistedState {
   customGames: CustomGameSpec[];
   profiles: Record<string, GamescopeProfile>;
-  lastPlayed: Record<string, number>; // gameId -> epoch seconds
+  lastPlayed: Record<string, number>;
 }
 
 function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
@@ -18,8 +18,6 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
   const home = homedir();
   const assetsDir = appRoot ? join(appRoot, "assets") : join(home, ".local", "share", "ember", "current", "assets");
 
-  // Cemu 2.6 + BOTW: MUST run via `cemu-botw/bin/launch` (native Sway Wayland + controller.ts GUID sync + fullscreen.ts canvas refresh).
-  // Nested X11 gamescope deadlocks Cemu 2.6's Vulkan VSync=2 swapchain at "Cemu 2.6 - loading...".
   const botwLaunch = join(home, ".local", "share", "cemu-botw", "bin", "launch");
   const botwIcon = join(assetsDir, "botw.svg");
   if (existsSync(botwLaunch)) {
@@ -30,6 +28,7 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
       id: "botw",
       title: "塞尔达传说：旷野之息",
       subtitle: "Cemu · Wii U 增强版",
+      category: "game",
       command: botwLaunch,
       args: [],
       cwd: join(home, ".local", "share", "cemu-botw", "data"),
@@ -43,7 +42,6 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
     });
   }
 
-  // NX2navi Ocarina of Time: run via `nx2navi/bin/launch` (sets ulimit -s 16384, native Wayland SDL_APP_ID=nx2navi, and HTPC audio sink).
   const ocarinaLaunch = join(home, ".local", "share", "nx2navi", "bin", "launch");
   const ocarinaIcon = join(assetsDir, "ocarina.svg");
   if (existsSync(ocarinaLaunch)) {
@@ -54,6 +52,7 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
       id: "ocarina",
       title: "塞尔达传说：时之笛",
       subtitle: "Ship of Harkinian · 原生重制",
+      category: "game",
       command: ocarinaLaunch,
       args: [],
       cwd: join(home, ".local", "share", "nx2navi", "game"),
@@ -66,13 +65,37 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
     });
   }
 
+  const wiliLaunch = join(home, ".local", "share", "wiliwili", "bin", "launch");
+  const wiliIcon = join(assetsDir, "wiliwili.svg");
+  if (existsSync(wiliLaunch)) {
+    const assetUrl = existsSync(wiliIcon)
+      ? `ember-asset://local?path=${encodeURIComponent(wiliIcon)}`
+      : undefined;
+    seeds.push({
+      id: "wiliwili",
+      title: "哔哩哔哩 · wiliwili",
+      subtitle: "原生手柄大屏客户端 · 4K 弹幕",
+      category: "media",
+      command: wiliLaunch,
+      args: [],
+      cwd: join(home, ".local", "share", "wiliwili"),
+      env: {
+        WILIWILI_HOME: join(home, ".local", "share", "wiliwili")
+      },
+      coverUrl: assetUrl,
+      heroUrl: assetUrl,
+      windowMatch: ["wiliwili", "cn.xfangfang.wiliwili"]
+    });
+  }
+
   return seeds;
 }
 
 function defaultProfilesForSeeds(): Record<string, GamescopeProfile> {
   return {
     "custom:botw": { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false },
-    "custom:ocarina": { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false }
+    "custom:ocarina": { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false },
+    "custom:wiliwili": { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false }
   };
 }
 
@@ -101,7 +124,6 @@ export class ConfigStore {
         };
         let migrated = false;
 
-        // Auto-migrate early seed definitions that pointed directly to cemu-run (X11) or game/ocarina
         customGames = customGames.map((cg) => {
           if (cg.id === "botw" && cg.command.endsWith("/cemu-run")) {
             const replacement = freshSeeds.find((s) => s.id === "botw");
@@ -121,6 +143,14 @@ export class ConfigStore {
           }
           return cg;
         });
+
+        // Auto-seed wiliwili if newly installed and not yet in state.json
+        const wiliSeed = freshSeeds.find((s) => s.id === "wiliwili");
+        if (wiliSeed && !customGames.some((g) => g.id === "wiliwili")) {
+          customGames.push(wiliSeed);
+          profiles["custom:wiliwili"] = { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false };
+          migrated = true;
+        }
 
         const loaded: PersistedState = {
           customGames,
@@ -156,7 +186,7 @@ export class ConfigStore {
   upsertCustomGame(spec: CustomGameSpec): void {
     const cleanId = spec.id.trim().replace(/^custom:/, "");
     if (!/^[A-Za-z0-9._-]+$/.test(cleanId)) {
-      throw new Error("游戏 ID 仅允许字母、数字、点、下划线和连字符");
+      throw new Error("ID 仅允许字母、数字、点、下划线和连字符");
     }
     const normalized: CustomGameSpec = { ...spec, id: cleanId };
     const idx = this.data.customGames.findIndex((g) => g.id === cleanId);

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400">
+  <defs>
+    <linearGradient id="qs-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#062c2b"/>
+      <stop offset="55%" stop-color="#0d5c56"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+    <radialGradient id="qs-glow" cx="72%" cy="28%" r="60%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#062c2b" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="640" height="400" fill="url(#qs-bg)"/>
+  <rect width="640" height="400" fill="url(#qs-glow)"/>
+  <circle cx="470" cy="185" r="115" fill="none" stroke="#99f6e4" stroke-opacity="0.22" stroke-width="18"/>
+  <circle cx="470" cy="185" r="72" fill="#042f2e" fill-opacity="0.65" stroke="#5eead4" stroke-width="4"/>
+  <path d="M458 152v66a22 22 0 1 1-14-20.5V142l52-14v56a22 22 0 1 1-14-20.5v-22z" fill="#5eead4"/>
+  <circle cx="170" cy="120" r="14" fill="#99f6e4" fill-opacity="0.45"/>
+  <circle cx="215" cy="88" r="8" fill="#ccfbf1" fill-opacity="0.6"/>
+  <circle cx="135" cy="168" r="7" fill="#99f6e4" fill-opacity="0.35"/>
+</svg>

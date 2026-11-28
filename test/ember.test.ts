@@ -27,6 +27,7 @@ import {
   isSteamRuntimeTool,
   parseVdf
 } from "../src/main/steam";
+import { parseLrcLyrics } from "../src/main/media-hub";
 import { encodeIpcPacket, IpcFrameDecoder } from "../src/main/sway";
 
 function makeEvdevFrame(type: number, code: number, value: number): Buffer {
@@ -219,5 +220,15 @@ describe("Sway i3-ipc framing and Linux process tree SIGSTOP/SIGCONT/SIGKILL", (
     signalProcessSet(collectProcessTreePids(rootPid), "SIGKILL");
     const exited = await waitUntilExited(() => collectProcessTreePids(rootPid), 1500);
     expect(exited).toBe(true);
+  });
+
+  test("parses timestamped LRC lyrics accurately for Qishui Music view", () => {
+    const sampleLrc = "[00:16.180]再也回不到从前\n[01:02.50]多希望你在身边\n[00:05.000]Intro";
+    const parsed = parseLrcLyrics(sampleLrc);
+    expect(parsed).toEqual([
+      { timeSec: 5, text: "Intro" },
+      { timeSec: 16.18, text: "再也回不到从前" },
+      { timeSec: 62.5, text: "多希望你在身边" }
+    ]);
   });
 });

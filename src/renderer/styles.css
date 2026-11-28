@@ -11,6 +11,91 @@
   }
 }
 
-::-webkit-scrollbar {
+::-webkit-scrollbar,
+.ember-no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+@keyframes emberFadeSlideIn {
+  from {
+    opacity: 0;
+    transform: scale(0.975) translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes emberDrawerSlideLeft {
+  from {
+    opacity: 0;
+    transform: translateX(72px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes emberBackdropFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes emberHeroZoom {
+  from {
+    opacity: 0.15;
+    transform: scale(1.06);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes emberSpinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes emberPulseBar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.ember-view-enter {
+  animation: emberFadeSlideIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ember-drawer-in {
+  animation: emberDrawerSlideLeft 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ember-backdrop-in {
+  animation: emberBackdropFade 220ms ease-out both;
+}
+
+.ember-hero-enter {
+  animation: emberHeroZoom 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ember-spin-slow {
+  animation: emberSpinSlow 18s linear infinite;
+}
+
+.ember-indeterminate-bar {
+  animation: emberPulseBar 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }

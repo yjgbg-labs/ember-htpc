@@ -24,6 +24,22 @@ const api: EmberApi = {
     ipcRenderer.invoke("ember:adjustVolume", target, deltaPercent),
   toggleMute: () => ipcRenderer.invoke("ember:toggleMute"),
   openSteamClient: () => ipcRenderer.invoke("ember:openSteamClient"),
+  downloadSteamGame: (appId: string) => ipcRenderer.invoke("ember:downloadSteamGame", appId),
+  pauseSteamDownload: (appId: string) => ipcRenderer.invoke("ember:pauseSteamDownload", appId),
+  resumeSteamDownload: (appId: string) => ipcRenderer.invoke("ember:resumeSteamDownload", appId),
+  mediaGetAuth: (provider, refresh) => ipcRenderer.invoke("ember:mediaGetAuth", provider, refresh),
+  mediaStartQrLogin: (provider) => ipcRenderer.invoke("ember:mediaStartQrLogin", provider),
+  mediaPollQrLogin: (provider, token) => ipcRenderer.invoke("ember:mediaPollQrLogin", provider, token),
+  mediaLogout: (provider) => ipcRenderer.invoke("ember:mediaLogout", provider),
+  mediaBrowse: (provider, query, page, category) =>
+    ipcRenderer.invoke("ember:mediaBrowse", provider, query, page, category),
+  mediaFolders: (provider) => ipcRenderer.invoke("ember:mediaFolders", provider),
+  mediaFolderDetail: (provider, folderId, page) =>
+    ipcRenderer.invoke("ember:mediaFolderDetail", provider, folderId, page),
+  mediaDetail: (provider, id) => ipcRenderer.invoke("ember:mediaDetail", provider, id),
+  mediaPlaySong: (id) => ipcRenderer.invoke("ember:mediaPlaySong", id),
+  mediaLaunchTencentVideo: (cid, vid, title) =>
+    ipcRenderer.invoke("ember:mediaLaunchTencentVideo", cid, vid, title),
   onStateChange: (cb: (state: ConsoleStateSnapshot) => void) => {
     const listener = (_event: unknown, state: ConsoleStateSnapshot) => cb(state);
     ipcRenderer.on("ember:state", listener);
