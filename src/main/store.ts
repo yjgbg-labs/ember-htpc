@@ -18,21 +18,11 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
   const home = homedir();
   const assetsDir = appRoot ? join(appRoot, "assets") : join(home, ".local", "share", "ember", "current", "assets");
 
-  const botwRunner = join(home, ".local", "share", "cemu-botw", "bin", "cemu-run");
-  const botwRpx = join(
-    home,
-    ".local",
-    "share",
-    "cemu-botw",
-    "data",
-    "Games",
-    "Base Games",
-    "The Legend of Zelda Breath of the Wild [ALZJ01]",
-    "code",
-    "U-King.rpx"
-  );
+  // Cemu 2.6 + BOTW: MUST run via `cemu-botw/bin/launch` (native Sway Wayland + controller.ts GUID sync + fullscreen.ts canvas refresh).
+  // Nested X11 gamescope deadlocks Cemu 2.6's Vulkan VSync=2 swapchain at "Cemu 2.6 - loading...".
+  const botwLaunch = join(home, ".local", "share", "cemu-botw", "bin", "launch");
   const botwIcon = join(assetsDir, "botw.svg");
-  if (existsSync(botwRunner) && existsSync(botwRpx)) {
+  if (existsSync(botwLaunch)) {
     const assetUrl = existsSync(botwIcon)
       ? `ember-asset://local?path=${encodeURIComponent(botwIcon)}`
       : undefined;
@@ -40,18 +30,12 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
       id: "botw",
       title: "塞尔达传说：旷野之息",
       subtitle: "Cemu · Wii U 增强版",
-      command: botwRunner,
-      args: [
-        "--mlc",
-        join(home, ".local", "share", "cemu-botw", "data", "mlc01"),
-        "--game",
-        botwRpx,
-        "--fullscreen"
-      ],
+      command: botwLaunch,
+      args: [],
       cwd: join(home, ".local", "share", "cemu-botw", "data"),
       env: {
         CEMU_HOME: join(home, ".local", "share", "cemu-botw"),
-        CEMU_GDK_BACKEND: "x11"
+        CEMU_GDK_BACKEND: "wayland"
       },
       coverUrl: assetUrl,
       heroUrl: assetUrl,
@@ -59,9 +43,10 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
     });
   }
 
-  const ocarinaBin = join(home, ".local", "share", "nx2navi", "game", "ocarina");
+  // NX2navi Ocarina of Time: run via `nx2navi/bin/launch` (sets ulimit -s 16384, native Wayland SDL_APP_ID=nx2navi, and HTPC audio sink).
+  const ocarinaLaunch = join(home, ".local", "share", "nx2navi", "bin", "launch");
   const ocarinaIcon = join(assetsDir, "ocarina.svg");
-  if (existsSync(ocarinaBin)) {
+  if (existsSync(ocarinaLaunch)) {
     const assetUrl = existsSync(ocarinaIcon)
       ? `ember-asset://local?path=${encodeURIComponent(ocarinaIcon)}`
       : undefined;
@@ -69,13 +54,11 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
       id: "ocarina",
       title: "塞尔达传说：时之笛",
       subtitle: "Ship of Harkinian · 原生重制",
-      command: ocarinaBin,
+      command: ocarinaLaunch,
       args: [],
       cwd: join(home, ".local", "share", "nx2navi", "game"),
       env: {
-        NX2NAVI_HOME: join(home, ".local", "share", "nx2navi"),
-        LD_LIBRARY_PATH: join(home, ".local", "share", "nx2navi", "toolchain", "sysroot", "usr", "lib", "x86_64-linux-gnu"),
-        SDL_VIDEO_DRIVER: "x11"
+        NX2NAVI_HOME: join(home, ".local", "share", "nx2navi")
       },
       coverUrl: assetUrl,
       heroUrl: assetUrl,
@@ -84,6 +67,13 @@ function defaultSeedGames(appRoot?: string): CustomGameSpec[] {
   }
 
   return seeds;
+}
+
+function defaultProfilesForSeeds(): Record<string, GamescopeProfile> {
+  return {
+    "custom:botw": { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false },
+    "custom:ocarina": { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false }
+  };
 }
 
 export class ConfigStore {
@@ -99,21 +89,53 @@ export class ConfigStore {
   }
 
   private load(): PersistedState {
+    const freshSeeds = defaultSeedGames(this.appRoot);
+    const seedProfiles = defaultProfilesForSeeds();
     if (existsSync(this.filePath)) {
       try {
         const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<PersistedState>;
-        return {
-          customGames: Array.isArray(parsed.customGames) ? parsed.customGames : defaultSeedGames(this.appRoot),
-          profiles: parsed.profiles && typeof parsed.profiles === "object" ? parsed.profiles : {},
+        let customGames = Array.isArray(parsed.customGames) ? parsed.customGames : freshSeeds;
+        const profiles: Record<string, GamescopeProfile> = {
+          ...seedProfiles,
+          ...(parsed.profiles && typeof parsed.profiles === "object" ? parsed.profiles : {})
+        };
+        let migrated = false;
+
+        // Auto-migrate early seed definitions that pointed directly to cemu-run (X11) or game/ocarina
+        customGames = customGames.map((cg) => {
+          if (cg.id === "botw" && cg.command.endsWith("/cemu-run")) {
+            const replacement = freshSeeds.find((s) => s.id === "botw");
+            if (replacement) {
+              profiles["custom:botw"] = { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false };
+              migrated = true;
+              return replacement;
+            }
+          }
+          if (cg.id === "ocarina" && cg.command.endsWith("/game/ocarina")) {
+            const replacement = freshSeeds.find((s) => s.id === "ocarina");
+            if (replacement) {
+              profiles["custom:ocarina"] = { ...DEFAULT_GAMESCOPE_PROFILE, enabled: false };
+              migrated = true;
+              return replacement;
+            }
+          }
+          return cg;
+        });
+
+        const loaded: PersistedState = {
+          customGames,
+          profiles,
           lastPlayed: parsed.lastPlayed && typeof parsed.lastPlayed === "object" ? parsed.lastPlayed : {}
         };
+        if (migrated) this.save(loaded);
+        return loaded;
       } catch {
         // fallback to defaults
       }
     }
     const seeded: PersistedState = {
-      customGames: defaultSeedGames(this.appRoot),
-      profiles: {},
+      customGames: freshSeeds,
+      profiles: seedProfiles,
       lastPlayed: {}
     };
     this.save(seeded);

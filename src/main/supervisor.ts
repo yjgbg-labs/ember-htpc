@@ -12,7 +12,7 @@ import type {
   GamescopeProfile,
   NavAction
 } from "../shared/ipc";
-import { AudioBusCtl } from "./audio";
+import { AudioBusCtl, HTPC_VIRTUAL_SINK } from "./audio";
 import { GamepadEngine, resolveDefaultRumbleBinary, type GamepadSignal } from "./gamepad";
 import {
   collectProcessTreePids,
@@ -83,6 +83,7 @@ export class ConsoleSupervisor {
     if (this.launchWatchTimer) clearTimeout(this.launchWatchTimer);
     this.gamepad.stop();
     this.sway.stop();
+    this.audio.stop();
   }
 
   onStateChange(cb: (state: ConsoleStateSnapshot) => void): () => void {
@@ -211,9 +212,11 @@ export class ConsoleSupervisor {
     const gsArgs = buildGamescopeArgs(game.id, game.profile);
 
     if (game.source === "custom" && game.customSpec) {
+      await this.audio.ensureVirtualBus();
       const spec = game.customSpec;
       const env: NodeJS.ProcessEnv = {
         ...process.env,
+        PULSE_SINK: HTPC_VIRTUAL_SINK,
         ...spec.env,
         EMBER_GAME_ID: game.id
       };
@@ -284,19 +287,22 @@ export class ConsoleSupervisor {
   private async reconcileSwayWindows(checkLaunchTimeout = false): Promise<void> {
     if (!this.activeSession) return;
     const windows = await this.sway.getWindows();
-    const gameWin = windows.find((w) => this.matchesActiveGameWindow(w, this.activeSession!));
+    const session = this.activeSession;
+    if (!session) return;
+
+    const gameWin = windows.find((w) => this.matchesActiveGameWindow(w, session));
 
     if (gameWin) {
       if (this.launchWatchTimer) {
         clearTimeout(this.launchWatchTimer);
         this.launchWatchTimer = null;
       }
-      this.activeSession.windowConId = gameWin.conId;
-      if (gameWin.pid && !this.activeSession.rootPid) {
-        this.activeSession.rootPid = gameWin.pid;
+      session.windowConId = gameWin.conId;
+      if (gameWin.pid && !session.rootPid) {
+        session.rootPid = gameWin.pid;
       }
-      if (this.activeSession.status === "launching") {
-        this.activeSession.status = "running";
+      if (session.status === "launching") {
+        session.status = "running";
         this.phase = "in-game";
         await this.sway.activateWorkspace("game");
         this.emitState();
@@ -305,12 +311,12 @@ export class ConsoleSupervisor {
     }
 
     // Window disappeared after running -> game exited!
-    if (this.activeSession.status === "running" || this.activeSession.status === "quitting") {
+    if (session.status === "running" || session.status === "quitting") {
       await this.onGameExitedCleanly();
-    } else if (checkLaunchTimeout && this.activeSession.status === "launching") {
+    } else if (checkLaunchTimeout && session.status === "launching") {
       const pids = this.collectActiveGamePids();
       if (!isAnyPidAlive(pids)) {
-        this.notice = `《${this.activeSession.title}》未检测到游戏窗口，已返回桌面`;
+        this.notice = `《${session.title}》未检测到游戏窗口，已返回桌面`;
         await this.onGameExitedCleanly();
       }
     }

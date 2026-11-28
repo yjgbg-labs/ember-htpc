@@ -4,6 +4,7 @@ set -eu
 game_id=${1:?Usage: ember-gamescope <game-id> [gamescope options] -- <program> [arguments]}
 shift
 export EMBER_GAME_ID="$game_id"
+export PULSE_SINK="${EMBER_PULSE_SINK:-qijian.audio}"
 # SDL's X11 driver inside Sway's XWayland is verified reliable for Vulkan/Proton on Radeon 780M.
 export SDL_VIDEODRIVER="${EMBER_GAMESCOPE_SDL_DRIVER:-x11}"
 exec "${EMBER_GAMESCOPE_BIN:-/usr/games/gamescope}" "$@"

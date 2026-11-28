@@ -1,27 +1,128 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import type { AudioState } from "../shared/ipc";
 import { collectProcessTreePids } from "./process-tree";
 
 const execFileAsync = promisify(execFile);
 
+export const HTPC_VIRTUAL_SINK = "qijian.audio";
+
 export class AudioBusCtl {
   private cachedState: AudioState = {
-    sinkName: "HTPC Audio",
+    sinkName: "栖间 HTPC",
     volumePercent: 65,
     muted: false
   };
   private mutedStreamNodeIds = new Set<number>();
+  private loopbackProc: ChildProcess | null = null;
+  private virtualNodeId: number | null = null;
+  private stopped = false;
+
+  /** Ensure dedicated virtual sink `qijian.audio` ("栖间 HTPC") exists so Cemu/Ocarina/Steam audio works without touching host default volume. */
+  async ensureVirtualBus(): Promise<void> {
+    if (this.stopped) return;
+    const existing = await this.findSinkNodeId(HTPC_VIRTUAL_SINK);
+    if (existing !== null) {
+      this.virtualNodeId = existing;
+      return;
+    }
+    if (this.loopbackProc && this.loopbackProc.exitCode === null) return;
+
+    try {
+      const child = spawn(
+        "/usr/bin/pw-loopback",
+        [
+          "--name=ember-htpc-audio",
+          "--channels=2",
+          "--channel-map=[ FL, FR ]",
+          "--latency=20",
+          `--capture-props=${JSON.stringify({
+            "media.class": "Audio/Sink",
+            "node.name": HTPC_VIRTUAL_SINK,
+            "node.description": "栖间 HTPC",
+            "node.virtual": true,
+            "priority.session": -1000,
+            "audio.position": ["FL", "FR"]
+          })}`,
+          `--playback-props=${JSON.stringify({
+            "node.name": "qijian.audio.output",
+            "node.description": "Ember HTPC → 扬声器",
+            "node.passive": true,
+            "audio.position": ["FL", "FR"]
+          })}`
+        ],
+        { stdio: "ignore" }
+      );
+      this.loopbackProc = child;
+      child.on("exit", () => {
+        if (this.loopbackProc === child) {
+          this.loopbackProc = null;
+          this.virtualNodeId = null;
+        }
+        if (!this.stopped) {
+          setTimeout(() => void this.ensureVirtualBus(), 2000);
+        }
+      });
+
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const id = await this.findSinkNodeId(HTPC_VIRTUAL_SINK);
+        if (id !== null) {
+          this.virtualNodeId = id;
+          await execFileAsync("wpctl", ["set-volume", String(id), `${(this.cachedState.volumePercent / 100).toFixed(2)}`], {
+            timeout: 1500
+          }).catch(() => {});
+          break;
+        }
+      }
+    } catch {
+      // fall back to @DEFAULT_AUDIO_SINK@ if pw-loopback unavailable
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.loopbackProc && this.loopbackProc.exitCode === null) {
+      this.loopbackProc.kill("SIGTERM");
+    }
+    this.loopbackProc = null;
+  }
+
+  private async findSinkNodeId(nodeName: string): Promise<number | null> {
+    try {
+      const { stdout } = await execFileAsync("pw-dump", [], { timeout: 2000, maxBuffer: 8 * 1024 * 1024 });
+      const items = JSON.parse(stdout) as any[];
+      const found = items.find(
+        (o) => o?.type === "PipeWire:Interface:Node" && o?.info?.props?.["node.name"] === nodeName
+      );
+      return typeof found?.id === "number" ? found.id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async resolveTargetSinkArg(): Promise<string> {
+    if (this.virtualNodeId !== null) {
+      return String(this.virtualNodeId);
+    }
+    const id = await this.findSinkNodeId(HTPC_VIRTUAL_SINK);
+    if (id !== null) {
+      this.virtualNodeId = id;
+      return String(id);
+    }
+    return "@DEFAULT_AUDIO_SINK@";
+  }
 
   async refresh(): Promise<AudioState> {
+    await this.ensureVirtualBus();
     try {
-      const { stdout } = await execFileAsync("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], { timeout: 2000 });
-      // Example output: "Volume: 0.80" or "Volume: 0.80 [MUTED]"
+      const target = await this.resolveTargetSinkArg();
+      const { stdout } = await execFileAsync("wpctl", ["get-volume", target], { timeout: 2000 });
       const match = stdout.match(/Volume:\s*([0-9.]+)/i);
       const vol = match ? Math.round(Number.parseFloat(match[1]!) * 100) : this.cachedState.volumePercent;
       const muted = stdout.includes("[MUTED]");
       this.cachedState = {
-        sinkName: "主音频输出",
+        sinkName: target === "@DEFAULT_AUDIO_SINK@" ? "主音频输出" : "栖间 HTPC",
         volumePercent: Math.max(0, Math.min(100, vol)),
         muted
       };
@@ -39,10 +140,11 @@ export class AudioBusCtl {
     const cur = await this.refresh();
     const next = Math.max(0, Math.min(100, cur.volumePercent + deltaPercent));
     try {
+      const target = await this.resolveTargetSinkArg();
       if (next > 0 && cur.muted) {
-        await execFileAsync("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], { timeout: 2000 });
+        await execFileAsync("wpctl", ["set-mute", target, "0"], { timeout: 2000 });
       }
-      await execFileAsync("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", `${(next / 100).toFixed(2)}`], {
+      await execFileAsync("wpctl", ["set-volume", target, `${(next / 100).toFixed(2)}`], {
         timeout: 2000
       });
     } catch {
@@ -53,7 +155,8 @@ export class AudioBusCtl {
 
   async toggleMute(): Promise<AudioState> {
     try {
-      await execFileAsync("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], { timeout: 2000 });
+      const target = await this.resolveTargetSinkArg();
+      await execFileAsync("wpctl", ["set-mute", target, "toggle"], { timeout: 2000 });
     } catch {
       // ignore
     }
