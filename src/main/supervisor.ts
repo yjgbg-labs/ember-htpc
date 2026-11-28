@@ -133,9 +133,11 @@ export class ConsoleSupervisor {
         if (gameWin.emberGameId && gameWin.emberGameId === g.id) return true;
         if (g.source === "steam" && g.steamAppId && gameWin.steamAppId === g.steamAppId) return true;
         const matchers = g.customSpec?.windowMatch ?? [];
-        const candidates = [gameWin.appId?.toLowerCase(), gameWin.windowClass?.toLowerCase()].filter(
-          Boolean
-        ) as string[];
+        const candidates = [
+          gameWin.appId?.toLowerCase(),
+          gameWin.windowClass?.toLowerCase(),
+          gameWin.name.toLowerCase()
+        ].filter(Boolean) as string[];
         return matchers.some((m) => candidates.some((c) => c.includes(m.toLowerCase())));
       });
 
@@ -508,19 +510,31 @@ export class ConsoleSupervisor {
     }, 800);
   }
 
-  private matchesActiveGameWindow(win: SwayWindowNode, session: ActiveSession): boolean {
+  private matchesActiveGameWindow(win: SwayWindowNode, session: ActiveSession, descendantPids: Set<number>): boolean {
+    if (win.name === "Ember Console") return false;
     if (session.gameId === "media:tencent") {
       return win.name.startsWith("EmberPlayer:");
     }
-    if (win.workspace !== "game") return false;
     if (win.emberGameId && win.emberGameId === session.gameId) return true;
+    if (win.pid && descendantPids.has(win.pid) && win.workspace !== "__background") return true;
+
     if (session.gameId.startsWith("steam:")) {
       const appId = session.gameId.slice("steam:".length);
       if (win.steamAppId === appId) return true;
-      if (win.windowClass?.toLowerCase() === "gamescope" || win.appId?.toLowerCase() === "gamescope") return true;
+      if (
+        win.workspace === "game" &&
+        (win.windowClass?.toLowerCase() === "gamescope" || win.appId?.toLowerCase() === "gamescope")
+      ) {
+        return true;
+      }
     }
     if (session.gameId.startsWith("custom:")) {
-      if (win.windowClass?.toLowerCase() === "gamescope" || win.appId?.toLowerCase() === "gamescope") return true;
+      if (
+        win.workspace === "game" &&
+        (win.windowClass?.toLowerCase() === "gamescope" || win.appId?.toLowerCase() === "gamescope")
+      ) {
+        return true;
+      }
       const game = this.listGames().find((g) => g.id === session.gameId);
       const matchers = game?.customSpec?.windowMatch ?? [];
       const candidates = [win.appId?.toLowerCase(), win.windowClass?.toLowerCase(), win.name.toLowerCase()].filter(
@@ -537,7 +551,8 @@ export class ConsoleSupervisor {
     const session = this.activeSession;
     if (!session) return;
 
-    const gameWin = windows.find((w) => this.matchesActiveGameWindow(w, session));
+    const descendantPids = new Set(this.collectActiveGamePids());
+    const gameWin = windows.find((w) => this.matchesActiveGameWindow(w, session, descendantPids));
 
     if (gameWin) {
       if (this.launchWatchTimer) {
@@ -547,6 +562,9 @@ export class ConsoleSupervisor {
       session.windowConId = gameWin.conId;
       if (gameWin.pid && !session.rootPid && session.gameId !== "media:tencent") {
         session.rootPid = gameWin.pid;
+      }
+      if (gameWin.workspace !== "game" || !gameWin.fullscreen) {
+        await this.sway.moveWindowToGameFullscreen(gameWin.conId);
       }
       if (session.status === "launching") {
         session.status = "running";

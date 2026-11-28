@@ -81,6 +81,8 @@ if [ -S "$EMBER_SWAYSOCK" ]; then
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi|wiliwili|cn\.xfangfang\.wiliwili)$"] workspace game' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi|wiliwili|cn\.xfangfang\.wiliwili)$"] move container to workspace game, fullscreen enable' >/dev/null || true
   SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [class="(?i)^wiliwili$"] move container to workspace game, fullscreen enable' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [title="(?i)^wiliwili$"] workspace game' >/dev/null || true
+  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [title="(?i)^wiliwili$"] move container to workspace game, fullscreen enable, focus' >/dev/null || true
 fi
 
 systemctl --user daemon-reload

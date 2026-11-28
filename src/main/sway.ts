@@ -80,7 +80,13 @@ export function extractWindowsFromTree(tree: any): SwayWindowNode[] {
     const ws = node.type === "workspace" && typeof node.name === "string" ? node.name : currentWorkspace;
     const appId = typeof node.app_id === "string" ? node.app_id : undefined;
     const winClass = typeof node.window_properties?.class === "string" ? node.window_properties.class : undefined;
-    const isLeafWindow = Boolean(appId || node.window != null);
+    const hasNoChildNodes = !Array.isArray(node.nodes) || node.nodes.length === 0;
+    const isLeafWindow = Boolean(
+      appId ||
+      node.window != null ||
+      node.shell === "xdg_shell" ||
+      (typeof node.pid === "number" && node.pid > 0 && hasNoChildNodes)
+    );
 
     if (isLeafWindow && typeof node.id === "number") {
       const pid = typeof node.pid === "number" && node.pid > 0 ? node.pid : undefined;
@@ -194,6 +200,10 @@ export class SwayClient {
 
   async closeWindow(conId: number): Promise<void> {
     await this.command(`[con_id=${conId}] kill`);
+  }
+
+  async moveWindowToGameFullscreen(conId: number): Promise<void> {
+    await this.command(`[con_id=${conId}] move container to workspace game, fullscreen enable, focus`).catch(() => {});
   }
 
   subscribeEvents(onChange: () => void): void {
