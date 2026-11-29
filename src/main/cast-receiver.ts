@@ -549,9 +549,10 @@ export class CastReceiver {
   private subscriptions = new Map<string, GenaSubscription>();
   private protocolListeners = new Set<(ev: { action: string; content: any }) => void>();
 
+  private readonly bootId = Math.floor(Date.now() / 1000);
   private state: CastReceiverState = {
     online: false,
-    deviceName: process.env.EMBER_CAST_NAME || "栖间投屏",
+    deviceName: process.env.EMBER_CAST_NAME || "Ember投屏",
     ip: "127.0.0.1",
     port: 9960,
     active: false,
@@ -567,7 +568,7 @@ export class CastReceiver {
     ip: "127.0.0.1",
     port: Number(process.env.EMBER_CAST_PORT || 9960),
     uuid: "",
-    name: process.env.EMBER_CAST_NAME || "栖间投屏"
+    name: process.env.EMBER_CAST_NAME || "Ember投屏"
   };
 
   constructor(private readonly hooks: CastLifecycleHooks) {
@@ -579,7 +580,7 @@ export class CastReceiver {
     } catch {}
     this.cfg.uuid =
       process.env.EMBER_CAST_UUID ||
-      `${createHash("md5").update(`ember-cast:${machineId}`).digest("hex").toUpperCase()}ATV`;
+      `${createHash("md5").update(`ember-cast:${this.cfg.name}:${machineId}`).digest("hex").toUpperCase()}ATV`;
   }
 
   get current(): CastReceiverState {
@@ -1653,8 +1654,8 @@ export class CastReceiver {
       `LOCATION: http://${this.cfg.ip}:${this.cfg.port}/description.xml`,
       "CACHE-CONTROL: max-age=60",
       "SERVER: Linux/6.0 UPnP/1.0 EmberDLNA/1.5",
-      "BOOTID.UPNP.ORG: 1732800000",
-      "CONFIGID.UPNP.ORG: 10177363"
+      `BOOTID.UPNP.ORG: ${this.bootId}`,
+      "CONFIGID.UPNP.ORG: 10177364"
     ];
   }
 

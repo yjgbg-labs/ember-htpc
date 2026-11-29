@@ -77,7 +77,7 @@ export function App() {
     activeSession: null,
     cast: {
       online: false,
-      deviceName: "栖间投屏",
+      deviceName: "Ember投屏",
       ip: "127.0.0.1",
       port: 9960,
       active: false,

@@ -24,6 +24,6 @@
     <path d="M 28 64 A 92 92 0 0 1 120 156" fill="none" stroke="#38bdf8" stroke-width="10" stroke-linecap="round" />
     <circle cx="30" cy="154" r="7" fill="#fb923c" />
   </g>
-  <text x="88" y="324" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="48" font-weight="800" letter-spacing="1">无线投屏 · 栖间</text>
+  <text x="88" y="324" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="48" font-weight="800" letter-spacing="1">无线投屏 · Ember</text>
   <text x="88" y="368" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="600">腾讯视频 · 哔哩哔哩 · 爱奇艺 · DLNA 4K HDR 直通</text>
 </svg>
