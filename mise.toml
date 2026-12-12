@@ -44,10 +44,10 @@ install -m 755 dist/bin/ember-gamescope "$HOME/.local/bin/ember-gamescope"
 install -m 755 dist/bin/ember-rumble "$HOME/.local/bin/ember-rumble"
 chmod 755 desktop/ember-shell.sh desktop/sway.sh desktop/session-env.sh
 
-cat > "$SYSTEMD_UNIT_DIR/ember-shell.service" <<EOF
+cat > "$SYSTEMD_UNIT_DIR/ember.service" <<EOF
 # Managed by ember deployment
 [Unit]
-Description=Ember Living-Room Console Shell
+Description=Ember Living-Room Console (Sway + Shell)
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
@@ -55,50 +55,37 @@ StartLimitBurst=5
 Type=simple
 WorkingDirectory=$EMBER_INSTALL_ROOT/current
 Environment="EMBER_APP_ROOT=$EMBER_INSTALL_ROOT/current"
+Environment="EMBER_DESKTOP_DIR=$EMBER_INSTALL_ROOT/current/desktop"
 Environment="EMBER_CONFIG_DIR=$EMBER_CONFIG_DIR"
+Environment="EMBER_DRM_DEVICE=$EMBER_DRM_DEVICE"
+Environment="SWAYSOCK=$EMBER_SWAYSOCK"
 Environment="GROOT_BASE_URL=$GROOT_BASE_URL"
 Environment="EMBER_TV_TARGET=$EMBER_TV_TARGET"
 Environment="PATH=$HOME/.bun/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
-ExecStart=/bin/sh $EMBER_INSTALL_ROOT/current/desktop/ember-shell.sh
-KillMode=process
+ExecStart=/bin/sh $EMBER_INSTALL_ROOT/current/desktop/sway.sh
 Restart=on-failure
-RestartSec=2
+RestartSec=3
 TimeoutStopSec=15
 
 [Install]
 WantedBy=default.target
 EOF
 
-systemd-analyze --user verify "$SYSTEMD_UNIT_DIR/ember-shell.service" || true
+systemd-analyze --user verify "$SYSTEMD_UNIT_DIR/ember.service" || true
 
-# Apply Sway window placement rules dynamically onto the live Sway session if active
-if [ -S "$EMBER_SWAYSOCK" ]; then
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="^ember-shell$" title="^Ember Console$"] workspace home' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [class="(?i)^ember-shell$" title="^Ember Console$"] workspace home' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="^ember-shell$" title="^Ember Console$"] move container to workspace home, fullscreen enable' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [class="(?i)^ember-shell$" title="^Ember Console$"] move container to workspace home, fullscreen enable' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [title="^EmberPlayer:"] move container to workspace game, fullscreen enable, focus' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi|wiliwili|cn\.xfangfang\.wiliwili)$"] workspace game' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="(?i)^(cemu|info\.cemu\.cemu|nx2navi|wiliwili|cn\.xfangfang\.wiliwili)$"] move container to workspace game, fullscreen enable' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [class="(?i)^wiliwili$"] move container to workspace game, fullscreen enable' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [title="(?i)^wiliwili$"] workspace game' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [title="(?i)^wiliwili$"] move container to workspace game, fullscreen enable, focus' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'assign [app_id="^ember-cast$"] workspace cast' >/dev/null || true
-  SWAYSOCK="$EMBER_SWAYSOCK" swaymsg 'for_window [app_id="^ember-cast$"] move container to workspace cast, fullscreen enable, focus' >/dev/null || true
-fi
+# Stop legacy split services cleanly before starting unified ember.service so DRM device is free
+for legacy in ember-shell.service groot-htpc-desktop.service groot-htpc-kiosk.service groot-htpc-next.service; do
+  if systemctl --user is-active --quiet "$legacy" || systemctl --user is-enabled --quiet "$legacy" 2>/dev/null; then
+    systemctl --user disable --now "$legacy" || true
+  fi
+done
+rm -f "$SYSTEMD_UNIT_DIR/ember-shell.service" "$SYSTEMD_UNIT_DIR/groot-htpc-desktop.service"
 
 systemctl --user daemon-reload
-# Stop legacy kiosk browser & legacy htpc-next cast daemon cleanly so Ember owns home & DLNA 9960/1900 exclusively
-if systemctl --user is-active --quiet groot-htpc-kiosk.service; then
-  systemctl --user disable --now groot-htpc-kiosk.service
-fi
-if systemctl --user is-active --quiet groot-htpc-next.service; then
-  systemctl --user disable --now groot-htpc-next.service
-fi
-systemctl --user enable "$SYSTEMD_UNIT_DIR/ember-shell.service" || systemctl --user enable ember-shell.service
-systemctl --user reset-failed ember-shell.service || true
-systemctl --user restart ember-shell.service
+systemctl --user enable "$SYSTEMD_UNIT_DIR/ember.service" || systemctl --user enable ember.service
+systemctl --user reset-failed ember.service || true
+systemctl --user restart ember.service
 sleep 3
-test "$(systemctl --user is-active ember-shell.service)" = "active"
-printf 'Deployed Ember shell (%s)\n' "$EMBER_INSTALL_ROOT/current"
+test "$(systemctl --user is-active ember.service)" = "active"
+printf 'Deployed unified ember.service (%s)\n' "$EMBER_INSTALL_ROOT/current"
 '''

@@ -4,10 +4,6 @@ if [ -f "$HOME/.config/ember/desktop.env" ]; then
   set -a
   . "$HOME/.config/ember/desktop.env"
   set +a
-elif [ -f "$HOME/.config/htpc-next/desktop.env" ]; then
-  set -a
-  . "$HOME/.config/htpc-next/desktop.env"
-  set +a
 fi
 
 export ELECTRON_OZONE_PLATFORM_HINT=x11
