@@ -72,7 +72,7 @@ export class ConsoleSupervisor {
   constructor(private readonly appRoot: string) {
     this.store = new ConfigStore(undefined, appRoot);
     this.media = new MediaHub();
-    this.sway = new SwayClient(() => process.env.SWAYSOCK || "/run/user/1000/htpc-sway.sock");
+    this.sway = new SwayClient(() => process.env.SWAYSOCK || "/run/user/1000/ember-sway.sock");
     this.audio = new AudioBusCtl();
     this.tv = new TvPowerCtl();
 
